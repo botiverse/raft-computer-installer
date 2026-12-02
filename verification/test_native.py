@@ -1892,12 +1892,13 @@ class InstallerContract(unittest.TestCase):
         # Windows PowerShell sets the console title while `&` runs a program;
         # with no console that threw before the installer started and nothing
         # was installed. Detached, the script starts its programs directly, and
-        # an argument with a space arrives intact.
+        # arguments arrive whole: two spaces would collapse if split, and the
+        # quote after a backslash takes QuoteArg's backslash/quote branch.
         extra = {"RAFT_COMPUTER_INSTALLER_RELEASE_BASE": self.server.base + "/installer"}
         machine = self.machine()
         with tempfile.TemporaryFile("w+") as log:
             result = subprocess.run(
-                machine.command(["--version", "1.0.0", "--setup", "/my-server", "--machine", "m 1"], bootstrap=True),
+                machine.command(["--version", "1.0.0", "--setup", "/my-server", "--machine", "m  1", 'x \\"y'], bootstrap=True),
                 env=machine.env(extra), text=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 timeout=180, creationflags=subprocess.DETACHED_PROCESS)
             log.seek(0)
@@ -1905,7 +1906,7 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertNotIn("console window title", output)
         self.assertEqual(machine.live()["version"], "1.0.0")
-        self.assertEqual((machine.home / "fixture-setup").read_text(), "/my-server --machine m 1")
+        self.assertEqual((machine.home / "fixture-setup").read_text(), '/my-server --machine m  1 x \\"y')
 
     @unittest.skipUnless(WINDOWS, "install.ps1 is the Windows entry script")
     def test_windows_entry_script_setup_by_argument_and_by_env(self):
