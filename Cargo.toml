@@ -39,6 +39,8 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 # Already in the tree via tokio; a bound, non-listening socket for refused-connection tests.
 socket2 = "0.6"
+# Paused time for the upgrade candidate's download bound.
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 # Internet Settings proxy, parsed in rust/proxy.rs.

@@ -51,13 +51,15 @@ impl Hooks for ProductHooks {
 pub const UPGRADE_HOST_BUDGET_MS: u64 = 300_000;
 
 /// `release` is the one this runner may download (an upgrade's frozen
-/// selection). Its candidate is then fetched with the installer's downloader
-/// (its roots, proxy settings, stall timeout and minimum attempt budget)
-/// instead of K's default one; K still makes a single attempt, with K's
-/// size-based budget (~14 minutes for the Computer's ~53 MB gzip), which a
-/// stall ends after `artifact::STALL_TIMEOUT`. The download is not inside the
-/// host budget (that bounds the preparation after it). A recovery runner
-/// downloads nothing and keeps K's default.
+/// selection). The upgrade has already downloaded it, with retries
+/// (`artifact::acquire_upgrade_candidate`), and placed it where K uses it
+/// without a request. Should K refuse that file, it fetches the candidate
+/// with the installer's downloader (its roots, proxy settings, stall timeout
+/// and minimum attempt budget) instead of K's default one, in a single
+/// attempt with K's size-based budget (~14 minutes for the Computer's
+/// ~53 MB gzip), which a stall ends after `artifact::STALL_TIMEOUT`. The
+/// download is not inside the host budget (that bounds the preparation after
+/// it). A recovery runner downloads nothing and keeps K's default.
 pub fn create(
     cfg: Config,
     source: Arc<dyn ReleaseSource>,
@@ -244,15 +246,10 @@ mod tests {
         use std::time::Duration;
         // acquire_sidecar, before K, in the same worker (DOWNLOAD_DEADLINE).
         let support_file = crate::artifact::DOWNLOAD_DEADLINE;
-        // K's single attempt for the ~53 MB gzip (K's size-based budget).
-        let candidate = Duration::from_millis(
-            crate::artifact::release_downloader(&release(53_000_000))
-                .unwrap()
-                .policy
-                .budgets(53_000_000)
-                .unwrap()
-                .overall_ms,
-        );
+        // All attempts of the installer's download of the ~53 MB gzip
+        // before K, bounded by what K's single attempt had (K then uses it
+        // without a request).
+        let candidate = crate::artifact::candidate_download_budget(&release(53_000_000)).unwrap();
         let preparation = Duration::from_millis(UPGRADE_HOST_BUDGET_MS);
         // k-carrier engine.rs upgrade: probe, quiesce, stop, start, probe and
         // resume are CommandHost calls of up to 120 s each; the readback is

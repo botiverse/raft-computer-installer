@@ -144,22 +144,26 @@ and published beside its matching binary, including during rollback. Product
 bytes run from the installation directory, outside K's slots.
 
 A download that receives no data for 30 s is stalled and its attempt ends
-(K's idle timeout, now set explicitly). The installer's own downloads for one
-request (a fresh install's or repair's support file and Raft Computer, an
-upgrade's support file) retry up to five times, each attempt resuming from
-the partial file with a Range request, and all of them, pauses included, end
-within 10 minutes; a slow transfer that keeps receiving data may use all of
-it. An upgrade's candidate is fetched by K in one attempt with K's size-based
-budget (the size over 64 KiB/s plus 30 s: about 14 minutes for the
-Computer's gzip) and the same stall timeout. A download that ends stalled
-fails with `download_stalled`; one that runs out of time says the connection
-was too slow. Nothing was changed either way. The first worker's 20 minutes
+(K's idle timeout, now set explicitly). Every download retries up to five
+times, each attempt resuming from the partial file with a Range request. For
+a fresh install's or repair's support file and Raft Computer, and an
+upgrade's support file, all attempts, pauses included, end within 10
+minutes; a slow transfer that keeps receiving data may use all of it. An
+upgrade's candidate is downloaded by the installer before K runs, within the
+budget K's single attempt had (the size over 64 KiB/s plus 30 s: about 14
+minutes for the Computer's gzip), and stored as the prefetched package, which
+K then uses without a request. A download that ends stalled fails with
+`download_stalled`; one that fails otherwise (it runs out of time, the server
+does not answer or answers with an error) fails with `download_failed`, and
+its reason names the cause, such as "the connection was too slow to finish
+the download in time". Nothing was changed either way. The first worker's 20 minutes
 cover a typical upgrade, but not every bound at once: the support file
 (10 min), the candidate (~14), the preparation (5) and the handover (six host
 calls of up to 2 min and a 5-minute read-back) add up to about 46 minutes.
 
-K downloads, verifies and stages an upgrade's candidate before it hands over.
-When K stops there without recording an outcome (a failed candidate download),
+K verifies and stages an upgrade's candidate before it hands over (and
+downloads it itself when the stored package was refused). When K stops there
+without recording an outcome (a failed candidate download),
 nothing was stopped or replaced: the installer settles K's operation as failed,
 under K's lock and only while K's transaction is at rest on the source
 version, and reports the upgrade failed with nothing changed. An operation
@@ -199,11 +203,14 @@ or torn file is just downloaded again. Once nothing refuses the upgrade,
 under K's lock, a cached file whose size and sha256 match the manifest just
 fetched from Hands is linked (or copied) to K's partial file, and K uses it without a
 request only after its own size and sha256 check (then the decoded binary's).
-A missing, mismatching or unusable cache only means the package is downloaded
-as before; the version is checked with the strict parser `upgrade --version`
+A missing or mismatching package is downloaded by the installer (with its
+retries, into its scratch directory) and moved into that same place in one
+rename, so it is handed to K the same way and a later attempt reuses it; an
+unusable cache only means K downloads it. The version is checked with the strict parser `upgrade --version`
 uses before it becomes a path. The receipt says where things came from:
-`detail.candidateSource` (`prefetch` or `network`; `network` also when K
-rejected the cache and downloaded), `detail.sidecarSource` (`cache` or
+`detail.candidateSource` (`prefetch` or `network`; `network` when the
+installer downloaded it, or when K rejected the cache and downloaded),
+`detail.sidecarSource` (`cache` or
 `network`) and `detail.prefetchError` when the cache could not be read.
 
 A failed write because the disk or the user's quota is full (ENOSPC, EDQUOT,

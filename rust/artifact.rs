@@ -291,6 +291,81 @@ pub fn release_downloader(release: &Release) -> Result<Downloader> {
     })
 }
 
+/// How long all attempts of an upgrade candidate's download, and the pauses
+/// between them, may take: the budget K's single attempt had
+/// (`release_downloader`: the size over 64 KiB/s plus 30 s, at least 120 s;
+/// ~838 s for the Computer's ~53 MB gzip). Retries spend that budget instead
+/// of adding to it, so an upgrade takes no longer at worst than before and
+/// a link that finishes in 10-14 minutes still succeeds.
+pub fn candidate_download_budget(release: &Release) -> Result<Duration> {
+    let budgets = release_downloader(release)?
+        .policy
+        .budgets(transfer_size(release))?;
+    Ok(Duration::from_millis(budgets.overall_ms))
+}
+
+/// Downloads an upgrade's candidate before K runs, with the installer's
+/// retries (`DOWNLOAD_RETRY_DELAYS`, each attempt resuming from the partial
+/// file) within `candidate_download_budget`, and stores it as the
+/// prefetched package (`prefetch::store`), which the upgrade then hands to
+/// K (`prefetch::place`): K uses it without a request. K fetched it in one
+/// attempt, so one dropped or slow transfer failed the upgrade.
+/// Nothing when the service already prefetched it. A failure is the
+/// user-facing `download_failure`; nothing was changed.
+///
+/// A problem with the prefetch cache never fails the upgrade: a cache that
+/// cannot be read counts as empty (the package is downloaded), and a
+/// package that cannot be stored there is left for K to download itself,
+/// as before this download existed. `Ok(Some(error))` is that problem, for
+/// `detail.prefetchError`.
+pub async fn acquire_upgrade_candidate(
+    cfg: &Config,
+    manifest: &Manifest,
+    phases: &PhaseLog,
+) -> Result<Option<crate::Error>> {
+    let downloader = reporting_downloader(phases, CANDIDATE_DOWNLOAD_KEY)?;
+    acquire_upgrade_candidate_with(cfg, manifest, &downloader).await
+}
+
+/// `acquire_upgrade_candidate` with its downloader given (tests use one
+/// that ignores the environment's proxy); the schedule and the bound are
+/// the real ones.
+async fn acquire_upgrade_candidate_with(
+    cfg: &Config,
+    manifest: &Manifest,
+    downloader: &Downloader,
+) -> Result<Option<crate::Error>> {
+    let unreadable = match crate::prefetch::present(cfg, manifest) {
+        Ok(true) => return Ok(None),
+        Ok(false) => None,
+        Err(error) => Some(error),
+    };
+    let ends = Instant::now() + candidate_download_budget(&manifest.release)?;
+    let unstored =
+        fetch_upgrade_candidate(cfg, manifest, downloader, &DOWNLOAD_RETRY_DELAYS, ends).await?;
+    Ok(unstored.or(unreadable))
+}
+
+/// Downloads the candidate and stores it as the prefetched package.
+/// `Ok(Some(error))`: it was downloaded but could not be stored.
+async fn fetch_upgrade_candidate(
+    cfg: &Config,
+    manifest: &Manifest,
+    downloader: &Downloader,
+    delays: &[Duration],
+    ends: Instant,
+) -> Result<Option<crate::Error>> {
+    version::exact(&manifest.version)?;
+    let scratch = cfg.scratch();
+    ensure_dir(&scratch)?;
+    let release = &manifest.release;
+    // The decoded bytes are not kept: K decodes the package again from the
+    // stored file.
+    download_with_retries(downloader, release, &scratch, "Raft Computer", delays, ends).await?;
+    let partial = partial_path(&scratch, transfer_url(release));
+    Ok(crate::prefetch::store(cfg, manifest, &partial).err())
+}
+
 async fn download_with_retries(
     downloader: &Downloader,
     release: &Release,
@@ -1680,6 +1755,304 @@ mod retry_tests {
         ] {
             assert!(!download_stalled(message), "{message}");
         }
+    }
+
+    fn upgrade_cfg() -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::load().unwrap();
+        cfg.state_home = dir.path().to_path_buf();
+        cfg.k_state = dir.path().join("computer/k");
+        cfg.installer_dir = dir.path().join("computer/installer");
+        (dir, cfg)
+    }
+
+    fn upgrade_manifest(url: &str, body: &[u8]) -> Manifest {
+        Manifest {
+            version: "1.48.0".into(),
+            release: release(url, body),
+            sidecar: None,
+        }
+    }
+
+    /// Production (1.25.19 -> 1.48.0): K fetched an upgrade's candidate in
+    /// one attempt, so one cut body or stall failed the upgrade. Now a
+    /// dropped body and a stall are retried, each attempt resuming where
+    /// the last stopped, and K then uses the stored package without a
+    /// request.
+    #[tokio::test]
+    async fn an_upgrade_candidate_is_retried_resumed_and_handed_to_k() {
+        let body = body();
+        let script = vec![Reply::Drop(20_000), Reply::StallAfter(10_000), Reply::Serve];
+        let server = Server::start(body.clone(), script);
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&server.url, &body);
+        let ends = Instant::now() + DOWNLOAD_DEADLINE;
+        let unusable = fetch_upgrade_candidate(&cfg, &manifest, &downloader(), &NO_WAIT, ends)
+            .await
+            .unwrap();
+        assert!(unusable.is_none(), "{unusable:?}");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(!requests[0].contains("range:"), "{requests:?}");
+        assert!(requests[1].contains(RESUMED), "{requests:?}");
+        assert!(requests[2].contains("range: bytes=30000-"), "{requests:?}");
+        assert!(crate::prefetch::present(&cfg, &manifest).unwrap());
+        assert!(!partial_path(&cfg.scratch(), &server.url).exists());
+
+        // The upgrade hands it to K, which uses it without a request.
+        assert!(crate::prefetch::place(&cfg, &manifest).unwrap());
+        let sent = Arc::new(Mutex::new(0));
+        let seen = sent.clone();
+        let k = Downloader {
+            report: Some(Arc::new(move |_: &k_carrier::artifact::TransferReport| {
+                *seen.lock().unwrap() += 1
+            })),
+            ..downloader()
+        };
+        let incoming = cfg.k_state.join("incoming");
+        let bytes = k
+            .download(&manifest.release, Some(&incoming), None)
+            .await
+            .unwrap();
+        assert_eq!(bytes, body);
+        assert_eq!(*sent.lock().unwrap(), 0, "K sent no request");
+    }
+
+    /// Every attempt failing fails the upgrade as download_failed, in the
+    /// words of `download_failure`, not install_failed; the partial file
+    /// stays for the next run to resume.
+    #[tokio::test]
+    async fn an_upgrade_candidate_that_never_arrives_fails_as_download_failed() {
+        let body = body();
+        let mut script = vec![Reply::Drop(20_000)];
+        script.extend([Reply::Status(503); 4]);
+        let server = Server::start(body.clone(), script);
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&server.url, &body);
+        let ends = Instant::now() + DOWNLOAD_DEADLINE;
+        let error = fetch_upgrade_candidate(&cfg, &manifest, &downloader(), &NO_WAIT, ends)
+            .await
+            .unwrap_err();
+        assert_eq!(server.requests().len(), 5);
+        assert!(is_download_failure(&error), "{error}");
+        let (line, (code, reason)) = crate::operation::failed_untouched(&error, "1.48.0");
+        assert_eq!(code, crate::report::FailureCode::DownloadFailed);
+        assert!(
+            reason.starts_with("Could not download Raft Computer from http://127.0.0.1:"),
+            "{reason}"
+        );
+        assert!(
+            reason.ends_with(
+                ": the server returned HTTP 503 Service Unavailable. Nothing was changed."
+            ),
+            "{reason}"
+        );
+        assert!(line.ends_with("Nothing was changed. Run the same install command again."));
+        assert!(!crate::prefetch::present(&cfg, &manifest).unwrap());
+        let partial = partial_path(&cfg.scratch(), &server.url);
+        assert_eq!(fs::metadata(partial).unwrap().len(), 20_000);
+    }
+
+    /// All attempts and pauses end at the deadline: a transfer that keeps
+    /// receiving data too slowly ends there, says the connection was too
+    /// slow, and starts no attempt that could not be answered in time.
+    #[tokio::test]
+    async fn an_upgrade_candidate_download_ends_at_its_deadline() {
+        let body = body();
+        let trickle = Reply::Trickle {
+            piece: 1024,
+            pause_ms: 100,
+        };
+        let server = Server::start(body.clone(), vec![trickle; 5]);
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&server.url, &body);
+        let started = Instant::now();
+        let deadline = Duration::from_millis(1500);
+        let error =
+            fetch_upgrade_candidate(&cfg, &manifest, &downloader(), &NO_WAIT, started + deadline)
+                .await
+                .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= deadline, "{elapsed:?}");
+        assert!(elapsed < deadline + Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!(server.requests().len(), 1, "no attempt after the deadline");
+        let (_, (code, reason)) = crate::operation::failed_untouched(&error, "1.48.0");
+        assert_eq!(code, crate::report::FailureCode::DownloadFailed);
+        assert!(
+            reason.contains("the connection was too slow to finish the download in time"),
+            "{reason}"
+        );
+    }
+
+    /// The candidate's deadline is the budget K's single attempt had, so
+    /// retries do not lengthen an upgrade's worst case.
+    #[test]
+    fn an_upgrade_candidate_gets_the_budget_of_ks_single_attempt() {
+        let mut gzip = release("https://hands.example/raw", b"x");
+        gzip.gzip = Some(k_carrier::artifact::Representation {
+            url: "https://hands.example/raw.gz".into(),
+            sha256: "0".repeat(64),
+            size: 53_000_000,
+        });
+        let single = release_downloader(&gzip)
+            .unwrap()
+            .policy
+            .budgets(53_000_000)
+            .unwrap()
+            .overall_ms;
+        let budget = candidate_download_budget(&gzip).unwrap();
+        assert_eq!(budget.as_millis() as u64, single);
+        assert_eq!(budget, Duration::from_millis(838_716));
+    }
+
+    /// The upgrade's real schedule and bound: no attempt starts, and the
+    /// download does not end, after `candidate_download_budget`. On paused
+    /// time against a server that never answers, each attempt ends at its
+    /// 30 s first-response timeout. The 64 KiB candidate's budget is about
+    /// 120 s (the floor), which fits three attempts (at 0, 31 and 64 s, the last
+    /// ending at 94 s); the next one (at 103 s, answered by 133 s) would
+    /// not be answered in time. Twice the budget would allow all five.
+    #[tokio::test(start_paused = true)]
+    async fn an_upgrade_candidate_download_starts_no_attempt_past_its_budget() {
+        // Accepts connections (the kernel's backlog) and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let body = body();
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&url, &body);
+        let budget = candidate_download_budget(&manifest.release).unwrap();
+        // The 120 s floor, rounded up by the rate it is reached with.
+        assert!(budget >= Duration::from_secs(120), "{budget:?}");
+        assert!(budget < Duration::from_secs(121), "{budget:?}");
+        let attempts = Arc::new(Mutex::new(0));
+        let counted = attempts.clone();
+        let downloader = Downloader {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            policy: crate::source::downloader().unwrap().policy,
+            report: Some(Arc::new(move |_: &k_carrier::artifact::TransferReport| {
+                *counted.lock().unwrap() += 1
+            })),
+        };
+        assert_eq!(downloader.policy.response_ms, 30_000);
+        let started = Instant::now();
+        let error = acquire_upgrade_candidate_with(&cfg, &manifest, &downloader)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(is_download_failure(&error), "{error}");
+        assert!(elapsed <= budget, "{elapsed:?}");
+        assert!(elapsed >= Duration::from_secs(94), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(95), "{elapsed:?}");
+        assert_eq!(*attempts.lock().unwrap(), 3);
+        drop(listener);
+    }
+
+    /// The prefetched package's path for `manifest`.
+    #[cfg(unix)]
+    fn cached(cfg: &Config, manifest: &Manifest) -> PathBuf {
+        crate::prefetch::root(cfg)
+            .join(&manifest.version)
+            .join(&manifest.release.sha256)
+    }
+
+    /// Whether this process is refused by `mode` (not so for root).
+    #[cfg(unix)]
+    fn refused(path: &Path) -> bool {
+        fs::read_dir(path).is_err() || fs::File::create(path.join(".probe")).is_err()
+    }
+
+    /// A prefetch cache that cannot be read never fails the upgrade: it
+    /// counts as empty, the package is downloaded and stored, and the
+    /// problem goes to `detail.prefetchError`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_prefetch_cache_is_downloaded_past_and_recorded() {
+        use std::os::unix::fs::PermissionsExt;
+        let body = body();
+        let server = Server::start(body.clone(), vec![Reply::Serve]);
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&server.url, &body);
+        // A package of the right size that cannot be read.
+        let path = cached(&cfg, &manifest);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_ok() {
+            return; // root reads anything
+        }
+        assert!(crate::prefetch::present(&cfg, &manifest).is_err());
+        let unusable = acquire_upgrade_candidate_with(&cfg, &manifest, &downloader())
+            .await
+            .unwrap()
+            .expect("the cache problem");
+        assert_eq!(server.requests().len(), 1, "downloaded");
+        assert!(crate::prefetch::present(&cfg, &manifest).unwrap(), "stored");
+        let mut detail = std::collections::BTreeMap::new();
+        crate::operation::record_prefetch_error(&mut detail, &unusable);
+        assert!(
+            detail["prefetchError"].contains("ermission denied"),
+            "{detail:?}"
+        );
+    }
+
+    /// A downloaded package that cannot be stored in the prefetch cache
+    /// never fails the upgrade: K downloads it itself, as before, and the
+    /// problem goes to `detail.prefetchError`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unwritable_prefetch_cache_leaves_the_download_to_k() {
+        use std::os::unix::fs::PermissionsExt;
+        let body = body();
+        let server = Server::start(body.clone(), vec![Reply::Serve, Reply::Serve]);
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&server.url, &body);
+        let version_dir = cached(&cfg, &manifest).parent().unwrap().to_path_buf();
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::set_permissions(&version_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        if !refused(&version_dir) {
+            return; // root writes anywhere
+        }
+        let unusable = acquire_upgrade_candidate_with(&cfg, &manifest, &downloader())
+            .await
+            .unwrap()
+            .expect("the cache problem");
+        let mut detail = std::collections::BTreeMap::new();
+        crate::operation::record_prefetch_error(&mut detail, &unusable);
+        assert!(
+            detail["prefetchError"].contains("ermission denied"),
+            "{detail:?}"
+        );
+        // Nothing is placed, and K's own download fetches the candidate.
+        assert!(!crate::prefetch::place(&cfg, &manifest).unwrap());
+        let bytes = downloader()
+            .download(&manifest.release, Some(&cfg.k_state.join("incoming")), None)
+            .await
+            .unwrap();
+        assert_eq!(bytes, body);
+        assert_eq!(server.requests().len(), 2, "the installer's and K's");
+        fs::set_permissions(&version_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A package the service already prefetched is used without a request.
+    #[tokio::test]
+    async fn a_prefetched_upgrade_candidate_is_not_downloaded_again() {
+        let body = body();
+        let (_dir, cfg) = upgrade_cfg();
+        // Nothing listens on the discard port: a request would fail.
+        let manifest = upgrade_manifest("http://127.0.0.1:9/file", &body);
+        let cached = crate::prefetch::root(&cfg)
+            .join(&manifest.version)
+            .join(&manifest.release.sha256);
+        fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        fs::write(&cached, &body).unwrap();
+        let phases = PhaseLog::default();
+        let unusable = acquire_upgrade_candidate(&cfg, &manifest, &phases)
+            .await
+            .unwrap();
+        assert!(unusable.is_none(), "{unusable:?}");
+        let mut detail = std::collections::BTreeMap::new();
+        phases.drain_into(&mut detail);
+        assert!(!detail.contains_key(CANDIDATE_DOWNLOAD_KEY), "{detail:?}");
     }
 }
 
