@@ -1,0 +1,7 @@
+# Windows binaries (the installer and raft-computer-launch.exe) link the C
+# runtime statically. A clean Windows has no Microsoft VC++ runtime, and a
+# binary that imports VCRUNTIME140.dll does not start there at all: the
+# loader refuses it (0xC0000135) before any of our code can print a word.
+# scripts/build.py checks the built .exe imports no C runtime DLL.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
