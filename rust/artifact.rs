@@ -312,11 +312,17 @@ pub fn candidate_download_budget(release: &Release) -> Result<Duration> {
 /// attempt, so one dropped or slow transfer failed the upgrade.
 /// Nothing when the service already prefetched it. A failure is the
 /// user-facing `download_failure`; nothing was changed.
+///
+/// A problem with the prefetch cache never fails the upgrade: a cache that
+/// cannot be read counts as empty (the package is downloaded), and a
+/// package that cannot be stored there is left for K to download itself,
+/// as before this download existed. `Ok(Some(error))` is that problem, for
+/// `detail.prefetchError`.
 pub async fn acquire_upgrade_candidate(
     cfg: &Config,
     manifest: &Manifest,
     phases: &PhaseLog,
-) -> Result<()> {
+) -> Result<Option<crate::Error>> {
     let downloader = reporting_downloader(phases, CANDIDATE_DOWNLOAD_KEY)?;
     acquire_upgrade_candidate_with(cfg, manifest, &downloader).await
 }
@@ -328,21 +334,27 @@ async fn acquire_upgrade_candidate_with(
     cfg: &Config,
     manifest: &Manifest,
     downloader: &Downloader,
-) -> Result<()> {
-    if crate::prefetch::present(cfg, manifest)? {
-        return Ok(());
-    }
+) -> Result<Option<crate::Error>> {
+    let unreadable = match crate::prefetch::present(cfg, manifest) {
+        Ok(true) => return Ok(None),
+        Ok(false) => None,
+        Err(error) => Some(error),
+    };
     let ends = Instant::now() + candidate_download_budget(&manifest.release)?;
-    fetch_upgrade_candidate(cfg, manifest, downloader, &DOWNLOAD_RETRY_DELAYS, ends).await
+    let unstored =
+        fetch_upgrade_candidate(cfg, manifest, downloader, &DOWNLOAD_RETRY_DELAYS, ends).await?;
+    Ok(unstored.or(unreadable))
 }
 
+/// Downloads the candidate and stores it as the prefetched package.
+/// `Ok(Some(error))`: it was downloaded but could not be stored.
 async fn fetch_upgrade_candidate(
     cfg: &Config,
     manifest: &Manifest,
     downloader: &Downloader,
     delays: &[Duration],
     ends: Instant,
-) -> Result<()> {
+) -> Result<Option<crate::Error>> {
     version::exact(&manifest.version)?;
     let scratch = cfg.scratch();
     ensure_dir(&scratch)?;
@@ -350,11 +362,8 @@ async fn fetch_upgrade_candidate(
     // The decoded bytes are not kept: K decodes the package again from the
     // stored file.
     download_with_retries(downloader, release, &scratch, "Raft Computer", delays, ends).await?;
-    crate::prefetch::store(
-        cfg,
-        manifest,
-        &partial_path(&scratch, transfer_url(release)),
-    )
+    let partial = partial_path(&scratch, transfer_url(release));
+    Ok(crate::prefetch::store(cfg, manifest, &partial).err())
 }
 
 async fn download_with_retries(
@@ -1778,9 +1787,10 @@ mod retry_tests {
         let (_dir, cfg) = upgrade_cfg();
         let manifest = upgrade_manifest(&server.url, &body);
         let ends = Instant::now() + DOWNLOAD_DEADLINE;
-        fetch_upgrade_candidate(&cfg, &manifest, &downloader(), &NO_WAIT, ends)
+        let unusable = fetch_upgrade_candidate(&cfg, &manifest, &downloader(), &NO_WAIT, ends)
             .await
             .unwrap();
+        assert!(unusable.is_none(), "{unusable:?}");
         let requests = server.requests();
         assert_eq!(requests.len(), 3, "{requests:?}");
         assert!(!requests[0].contains("range:"), "{requests:?}");
@@ -1937,6 +1947,91 @@ mod retry_tests {
         drop(listener);
     }
 
+    /// The prefetched package's path for `manifest`.
+    fn cached(cfg: &Config, manifest: &Manifest) -> PathBuf {
+        crate::prefetch::root(cfg)
+            .join(&manifest.version)
+            .join(&manifest.release.sha256)
+    }
+
+    /// Whether this process is refused by `mode` (not so for root).
+    #[cfg(unix)]
+    fn refused(path: &Path) -> bool {
+        fs::read_dir(path).is_err() || fs::File::create(path.join(".probe")).is_err()
+    }
+
+    /// A prefetch cache that cannot be read never fails the upgrade: it
+    /// counts as empty, the package is downloaded and stored, and the
+    /// problem goes to `detail.prefetchError`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_prefetch_cache_is_downloaded_past_and_recorded() {
+        use std::os::unix::fs::PermissionsExt;
+        let body = body();
+        let server = Server::start(body.clone(), vec![Reply::Serve]);
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&server.url, &body);
+        // A package of the right size that cannot be read.
+        let path = cached(&cfg, &manifest);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_ok() {
+            return; // root reads anything
+        }
+        assert!(crate::prefetch::present(&cfg, &manifest).is_err());
+        let unusable = acquire_upgrade_candidate_with(&cfg, &manifest, &downloader())
+            .await
+            .unwrap()
+            .expect("the cache problem");
+        assert_eq!(server.requests().len(), 1, "downloaded");
+        assert!(crate::prefetch::present(&cfg, &manifest).unwrap(), "stored");
+        let mut detail = std::collections::BTreeMap::new();
+        crate::operation::record_prefetch_error(&mut detail, &unusable);
+        assert!(
+            detail["prefetchError"].contains("ermission denied"),
+            "{detail:?}"
+        );
+    }
+
+    /// A downloaded package that cannot be stored in the prefetch cache
+    /// never fails the upgrade: K downloads it itself, as before, and the
+    /// problem goes to `detail.prefetchError`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unwritable_prefetch_cache_leaves_the_download_to_k() {
+        use std::os::unix::fs::PermissionsExt;
+        let body = body();
+        let server = Server::start(body.clone(), vec![Reply::Serve, Reply::Serve]);
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&server.url, &body);
+        let version_dir = cached(&cfg, &manifest).parent().unwrap().to_path_buf();
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::set_permissions(&version_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        if !refused(&version_dir) {
+            return; // root writes anywhere
+        }
+        let unusable = acquire_upgrade_candidate_with(&cfg, &manifest, &downloader())
+            .await
+            .unwrap()
+            .expect("the cache problem");
+        let mut detail = std::collections::BTreeMap::new();
+        crate::operation::record_prefetch_error(&mut detail, &unusable);
+        assert!(
+            detail["prefetchError"].contains("ermission denied"),
+            "{detail:?}"
+        );
+        // Nothing is placed, and K's own download fetches the candidate.
+        assert!(!crate::prefetch::place(&cfg, &manifest).unwrap());
+        let bytes = downloader()
+            .download(&manifest.release, Some(&cfg.k_state.join("incoming")), None)
+            .await
+            .unwrap();
+        assert_eq!(bytes, body);
+        assert_eq!(server.requests().len(), 2, "the installer's and K's");
+        fs::set_permissions(&version_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// A package the service already prefetched is used without a request.
     #[tokio::test]
     async fn a_prefetched_upgrade_candidate_is_not_downloaded_again() {
@@ -1950,9 +2045,10 @@ mod retry_tests {
         fs::create_dir_all(cached.parent().unwrap()).unwrap();
         fs::write(&cached, &body).unwrap();
         let phases = PhaseLog::default();
-        acquire_upgrade_candidate(&cfg, &manifest, &phases)
+        let unusable = acquire_upgrade_candidate(&cfg, &manifest, &phases)
             .await
             .unwrap();
+        assert!(unusable.is_none(), "{unusable:?}");
         let mut detail = std::collections::BTreeMap::new();
         phases.drain_into(&mut detail);
         assert!(!detail.contains_key(CANDIDATE_DOWNLOAD_KEY), "{detail:?}");

@@ -679,8 +679,12 @@ async fn upgrade(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
         let downloaded = downloading.elapsed();
         phases.add("download", downloaded);
         phases.drain_into(&mut plan.detail);
-        if let Err(error) = candidate {
-            return failed_candidate_download(cfg, plan, error);
+        match candidate {
+            // The cache could not be read or written: K downloads, as with
+            // any unusable cache.
+            Ok(Some(unusable)) => record_prefetch_error(&mut plan.detail, &unusable),
+            Ok(None) => {}
+            Err(error) => return failed_candidate_download(cfg, plan, error),
         }
         let _lock = UpgradeLock::acquire(&cfg.k_state)?;
         let from = plan
@@ -738,6 +742,12 @@ fn failed_candidate_download(cfg: &Config, plan: &mut Plan, error: Error) -> Res
     finish(cfg, plan, Outcome::Failed, Some(failure), line)
 }
 
+/// A prefetch cache that could not be used, in `detail.prefetchError`. It
+/// never fails the upgrade.
+pub(crate) fn record_prefetch_error(detail: &mut BTreeMap<String, String>, error: &Error) {
+    detail.insert("prefetchError".into(), diagnostic::safe_error(error));
+}
+
 /// Hands the package prefetched for this upgrade to K (`prefetch::place`;
 /// the caller holds K's lock) and records where the candidate comes from.
 /// Any problem with the cache only means the package is downloaded as
@@ -747,8 +757,7 @@ fn use_prefetched(cfg: &Config, plan: &mut Plan) {
     let placed = match prefetch::place(cfg, &plan.manifest) {
         Ok(placed) => placed,
         Err(error) => {
-            plan.detail
-                .insert("prefetchError".into(), diagnostic::safe_error(&error));
+            record_prefetch_error(&mut plan.detail, &error);
             false
         }
     };
