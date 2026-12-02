@@ -194,6 +194,7 @@ pub enum FailureCode {
     CandidateStartFailed,
     DiskFull,
     DowngradeNotAllowed,
+    DownloadFailed,
     DownloadStalled,
     EarlierRecoveryPending,
     EscapeFailed,
@@ -215,13 +216,14 @@ pub enum FailureCode {
 }
 
 impl FailureCode {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::CallerNotComputer,
         Self::CandidateCheckFailed,
         Self::CandidateCheckTimedOut,
         Self::CandidateStartFailed,
         Self::DiskFull,
         Self::DowngradeNotAllowed,
+        Self::DownloadFailed,
         Self::DownloadStalled,
         Self::EarlierRecoveryPending,
         Self::EscapeFailed,
@@ -250,6 +252,7 @@ impl FailureCode {
             Self::CandidateStartFailed => "candidate_start_failed",
             Self::DiskFull => "disk_full",
             Self::DowngradeNotAllowed => "downgrade_not_allowed",
+            Self::DownloadFailed => "download_failed",
             Self::DownloadStalled => "download_stalled",
             Self::EarlierRecoveryPending => "earlier_recovery_pending",
             Self::EscapeFailed => "escape_failed",
@@ -561,17 +564,18 @@ mod failure_code_tests {
             .into_iter()
             .map(|code| serde_json::to_string(&code).unwrap())
             .collect();
-        assert_eq!(values.len(), 24);
+        assert_eq!(values.len(), 25);
         assert_eq!(values[0], "\"caller_not_computer\"");
         assert_eq!(values[1], "\"candidate_check_failed\"");
         assert_eq!(values[2], "\"candidate_check_timed_out\"");
         assert_eq!(values[4], "\"disk_full\"");
-        assert_eq!(values[6], "\"download_stalled\"");
-        assert_eq!(values[7], "\"earlier_recovery_pending\"");
-        assert_eq!(values[8], "\"escape_failed\"");
-        assert_eq!(values[21], "\"result_unreadable\"");
-        assert_eq!(values[22], "\"running_as_root\"");
-        assert_eq!(values[23], "\"unexpected_error\"");
+        assert_eq!(values[6], "\"download_failed\"");
+        assert_eq!(values[7], "\"download_stalled\"");
+        assert_eq!(values[8], "\"earlier_recovery_pending\"");
+        assert_eq!(values[9], "\"escape_failed\"");
+        assert_eq!(values[22], "\"result_unreadable\"");
+        assert_eq!(values[23], "\"running_as_root\"");
+        assert_eq!(values[24], "\"unexpected_error\"");
         for code in FailureCode::ALL {
             assert_eq!(
                 serde_json::to_string(&code).unwrap(),

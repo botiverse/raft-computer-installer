@@ -38,7 +38,7 @@ def process_alive(pid):
 
 FAILURE_CODES = {
     "caller_not_computer", "candidate_check_failed", "candidate_check_timed_out",
-    "candidate_start_failed", "disk_full", "downgrade_not_allowed", "download_stalled", "earlier_recovery_pending", "escape_failed",
+    "candidate_start_failed", "disk_full", "downgrade_not_allowed", "download_failed", "download_stalled", "earlier_recovery_pending", "escape_failed",
     "install_failed", "installation_declined", "installation_dir_not_writable", "installation_held", "installation_path_mismatch",
     "interrupted_before_start", "legacy_failure", "operation_busy",
     "recovery_unresolved", "release_resolution_failed", "repair_not_needed",
@@ -1759,19 +1759,23 @@ class InstallerContract(unittest.TestCase):
     def test_upgrade_download_failure_changes_nothing_and_the_retry_upgrades(self):
         # #proj-raft-computer:#49 (c3353daa): K's own candidate download
         # failed before the handover and left its operation open, so the
-        # upgrade was reported unresolved although nothing had changed.
+        # upgrade was reported unresolved although nothing had changed. The
+        # installer now downloads the candidate before K runs, and names a
+        # failed download download_failed.
         machine = self.machine()
         machine.json(["install", "--version", "1.0.0"])
         self.server.authority_lies.add("1.1.0")
         failed = machine.json(["upgrade", "--version", "1.1.0"], expected=1)
         self.assert_failure_contract(failed)
         self.assertEqual(failed["receipt"]["outcome"], "failed")
-        self.assertEqual(failed["code"], "install_failed")
+        self.assertEqual(failed["code"], "download_failed")
         self.assertIn("Could not download Raft Computer from " + self.server.base + "/dl/raft-computer-cli/releases/", failed["line"])
         self.assertIn("does not match the published release", failed["line"])
         self.assertTrue(failed["line"].endswith("Nothing was changed. Run the same install command again."), failed["line"])
-        operation = json.loads((machine.k / "operation.json").read_text())
-        self.assertEqual((operation["phase"], operation["outcome"]), ("failed", "failed"))
+        operation_path = machine.k / "operation.json"
+        if operation_path.exists():
+            # No K operation is left open.
+            self.assertIsNotNone(json.loads(operation_path.read_text())["outcome"])
         self.assertEqual(machine.self_version(), "1.0.0")
         self.assertEqual(machine.json(["status"])["exitCode"], 0)
         self.server.authority_lies.discard("1.1.0")

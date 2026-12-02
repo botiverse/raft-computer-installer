@@ -422,6 +422,14 @@ pub(crate) async fn published_report(cfg: &Config) -> Result<k_carrier::state::E
 /// names the file and the URL).
 const DOWNLOAD_STALLED_REASON: &str = "The Raft Computer download stopped receiving data. Check this computer's internet connection and try again.";
 
+/// The reason of a download that failed for another cause than a stall:
+/// the named failure (`artifact::download_failure`: the file, the URL and
+/// why, such as "the connection was too slow to finish the download in
+/// time") and that nothing was changed.
+fn download_failed_reason(download: &str) -> String {
+    bounded_line(format!("{download}. Nothing was changed."))
+}
+
 /// The line and reason of a candidate that failed its first check, before
 /// anything was stopped or replaced.
 fn candidate_check_copy(code: FailureCode, target: &str) -> (String, String) {
@@ -662,6 +670,18 @@ async fn upgrade(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
         if let Some(refusal) = supervisor_refusal(cfg, plan).await? {
             return refuse_supervised(cfg, plan, refusal);
         }
+        // The candidate, with the installer's retries, once nothing refuses
+        // the upgrade and before K runs; K then uses the stored package. A
+        // failure here changed nothing.
+        let downloading = Instant::now();
+        let candidate = artifact::acquire_upgrade_candidate(cfg, &plan.manifest, &phases).await;
+        // Not part of `prepare`.
+        let downloaded = downloading.elapsed();
+        phases.add("download", downloaded);
+        phases.drain_into(&mut plan.detail);
+        if let Err(error) = candidate {
+            return failed_candidate_download(cfg, plan, error);
+        }
         let _lock = UpgradeLock::acquire(&cfg.k_state)?;
         let from = plan
             .from_version
@@ -675,7 +695,11 @@ async fn upgrade(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
         // prefetched package for the next attempt.
         use_prefetched(cfg, plan);
         if prepares {
-            report::add_phase(&mut plan.detail, "prepare", preparing.elapsed());
+            report::add_phase(
+                &mut plan.detail,
+                "prepare",
+                preparing.elapsed().saturating_sub(downloaded),
+            );
         }
         transition(cfg, plan, Phase::Upgrading)?;
     }
@@ -700,6 +724,18 @@ async fn upgrade(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
         Err(reply) => return Ok(reply),
     };
     settle_upgrade(cfg, plan, response).await
+}
+
+/// An upgrade whose candidate the installer could not download, before K
+/// ran: failed, nothing changed, named as `failed_untouched` names an
+/// install's download (download_stalled, download_failed, disk_full).
+fn failed_candidate_download(cfg: &Config, plan: &mut Plan, error: Error) -> Result<Reply> {
+    if error.is_uncertain() {
+        return Err(error);
+    }
+    record_failure_diagnostic(&mut plan.detail, &error);
+    let (line, failure) = failed_untouched(&error, &plan.manifest.version);
+    finish(cfg, plan, Outcome::Failed, Some(failure), line)
 }
 
 /// Hands the package prefetched for this upgrade to K (`prefetch::place`;
@@ -1398,6 +1434,16 @@ fn failed_before_handover(
             line,
             (FailureCode::DownloadStalled, DOWNLOAD_STALLED_REASON.into()),
         )
+    } else if let Some(download) =
+        cause.and_then(|cause| artifact::named_download_failure("Raft Computer", release, cause))
+    {
+        (
+            line,
+            (
+                FailureCode::DownloadFailed,
+                download_failed_reason(&download),
+            ),
+        )
     } else {
         (
             line,
@@ -1505,8 +1551,9 @@ async fn resume(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply> 
 }
 
 /// The line, code and reason of a run that failed before it changed
-/// anything (an install's or repair's download or candidate check).
-fn failed_untouched(error: &Error, target: &str) -> (String, (FailureCode, String)) {
+/// anything (an install's or repair's download or candidate check, an
+/// upgrade's candidate download before K ran).
+pub(crate) fn failed_untouched(error: &Error, target: &str) -> (String, (FailureCode, String)) {
     let text = error.to_string();
     if failure::classify(error) == failure::Cause::DiskFull || failure::disk_full_text(&text) {
         return disk_full_copy("The installation could not finish");
@@ -1536,10 +1583,7 @@ fn failed_untouched(error: &Error, target: &str) -> (String, (FailureCode, Strin
     } else {
         (
             line,
-            (
-                FailureCode::InstallFailed,
-                "The installation could not finish.".into(),
-            ),
+            (FailureCode::DownloadFailed, download_failed_reason(&text)),
         )
     }
 }
@@ -2630,8 +2674,10 @@ mod before_handover_tests {
         assert_eq!(line, generic);
     }
 
-    /// A fresh install's or repair's download that ended stalled after its
-    /// retries fails as download_stalled; other failures keep their codes.
+    /// A download (a fresh install's or repair's, or an upgrade's candidate
+    /// before K runs) that ended stalled after its retries fails as
+    /// download_stalled, one that failed otherwise as download_failed; other
+    /// failures keep their codes.
     #[test]
     fn a_stalled_install_download_fails_as_download_stalled() {
         let release = release();
@@ -2654,9 +2700,9 @@ mod before_handover_tests {
             "DOWNLOAD_FAILED: overall timeout",
         )
         .unwrap();
-        let (line, (code, reason)) = failed_untouched(&invalid(slow), "1.1.0");
-        assert_eq!(code, FailureCode::InstallFailed);
-        assert_eq!(reason, "The installation could not finish.");
+        let (line, (code, reason)) = failed_untouched(&invalid(slow.clone()), "1.1.0");
+        assert_eq!(code, FailureCode::DownloadFailed);
+        assert_eq!(reason, format!("{slow}. Nothing was changed."));
         assert!(line.contains("too slow"), "{line}");
         let (_, (code, _)) = failed_untouched(
             &invalid("CANDIDATE_CHECK_TIMED_OUT: product command timed out after 120 s"),
@@ -2717,19 +2763,58 @@ mod before_handover_tests {
         for (diagnostic, code) in [
             (
                 "DOWNLOAD_FAILED: overall timeout",
-                FailureCode::InstallFailed,
+                FailureCode::DownloadFailed,
             ),
             (
                 "DOWNLOAD_FAILED: HTTP 503 Service Unavailable",
-                FailureCode::InstallFailed,
+                FailureCode::DownloadFailed,
             ),
             (
                 "CANDIDATE_CHECK_TIMED_OUT: product command timed out after 120 s",
                 FailureCode::CandidateCheckTimedOut,
             ),
+            ("SWAP_FAILED: busy", FailureCode::InstallFailed),
         ] {
             let (_, (found, _)) = failed_before_handover("1.1.0", &release(), &detail(diagnostic));
             assert_eq!(found, code, "{diagnostic}");
+        }
+    }
+
+    /// Production, installer 0.4.3, 1.25.19 -> 1.48.0: candidate downloads K
+    /// recorded as "DOWNLOAD_FAILED: overall timeout" or "response timeout"
+    /// were reported as install_failed with "Raft Computer could not be
+    /// upgraded to <target>.". They are download_failed, and the reason says
+    /// why and that nothing was changed.
+    #[test]
+    fn a_failed_candidate_download_fails_as_download_failed() {
+        for (diagnostic, cause) in [
+            (
+                "DOWNLOAD_FAILED: overall timeout",
+                "the connection was too slow to finish the download in time",
+            ),
+            (
+                "DOWNLOAD_FAILED: response timeout",
+                "the download timed out",
+            ),
+            (
+                "upgrade still requires recovery: DOWNLOAD_FAILED: overall timeout",
+                "the connection was too slow to finish the download in time",
+            ),
+        ] {
+            let (line, (code, reason)) =
+                failed_before_handover("1.48.0", &release(), &detail(diagnostic));
+            assert_eq!(code, FailureCode::DownloadFailed, "{diagnostic}");
+            assert_eq!(
+                reason,
+                format!(
+                    "Could not download Raft Computer from https://hands.example/dl/raft-computer-cli/releases/1/linux-x64: {cause}. Nothing was changed."
+                )
+            );
+            assert!(line.contains(cause), "{line}");
+            for text in [&line, &reason] {
+                assert!(!text.contains("could not be upgraded"), "{text}");
+                assert!(!text.contains(code.as_str()), "{text}");
+            }
         }
     }
 

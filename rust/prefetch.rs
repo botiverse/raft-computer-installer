@@ -15,6 +15,10 @@
 //! a bad prefetched file can't fail an upgrade. Cleanup keeps such a newer
 //! support file only while `prefetch/<version>/` exists too.
 //!
+//! When the package is not there, the upgrade downloads it itself
+//! (`artifact::acquire_upgrade_candidate`, with retries) and moves it into
+//! the same place (`store`), so K gets it the same way.
+//!
 //! Nothing here is trusted: the upgrade checks the cached file against the
 //! manifest it just fetched from Hands, and K checks it again (size and
 //! sha256, then the decoded binary's) before it uses a byte of it. A file
@@ -72,35 +76,65 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
+/// The prefetched package for `manifest`, if one is there whose type, size
+/// and digest match the manifest. A mismatching one is deleted. The digest
+/// check here is an early exit; K's is the one that counts.
+fn matching(cfg: &Config, manifest: &Manifest) -> Result<Option<PathBuf>> {
+    let cached = cached_path(cfg, manifest)?;
+    let (_, sha, size) = transfer(manifest);
+    let meta = match fs::symlink_metadata(&cached) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if meta.is_dir() {
+        remove_dir(&cached)?;
+        return Ok(None);
+    }
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != size {
+        remove_file(&cached)?;
+        return Ok(None);
+    }
+    if sha256(&fs::read(&cached)?) != sha {
+        remove_file(&cached)?;
+        return Ok(None);
+    }
+    Ok(Some(cached))
+}
+
+/// Whether the package for `manifest` is prefetched and matches it.
+pub fn present(cfg: &Config, manifest: &Manifest) -> Result<bool> {
+    Ok(matching(cfg, manifest)?.is_some())
+}
+
+/// Puts a package the installer downloaded itself (`downloaded`: the
+/// complete partial file K's downloader verified) where the service's would
+/// be, in one rename, so the upgrade hands it to K like a prefetched one
+/// (`place`) and a later attempt reuses it. `downloaded` must be on the
+/// same file system (the installer's scratch directory).
+pub fn store(cfg: &Config, manifest: &Manifest, downloaded: &Path) -> Result<()> {
+    let cached = cached_path(cfg, manifest)?;
+    let dir = cached
+        .parent()
+        .ok_or_else(|| k_carrier::error::invalid("prefetch path has no parent"))?;
+    ensure_dir(dir)?;
+    fs::rename(downloaded, &cached)?;
+    sync_dir(dir)
+}
+
 /// Links (or, where that fails, copies) the prefetched package for
 /// `manifest` to the partial file K resumes
 /// from (`<k>/incoming/<sha256(url)>.part`), so K finds it complete and
 /// uses it without a request once its own digest check passes. Returns
 /// whether it did. A missing file, or one whose type, size or digest does
-/// not match the manifest, is not used (a mismatching one is deleted). The
-/// digest check here is an early exit; K's is the one that counts. K's
+/// not match the manifest, is not used (a mismatching one is deleted). K's
 /// incoming directory is written only under K's lock, which the caller
 /// holds.
 pub fn place(cfg: &Config, manifest: &Manifest) -> Result<bool> {
-    let cached = cached_path(cfg, manifest)?;
-    let (url, sha, size) = transfer(manifest);
-    let meta = match fs::symlink_metadata(&cached) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+    let Some(cached) = matching(cfg, manifest)? else {
+        return Ok(false);
     };
-    if meta.is_dir() {
-        remove_dir(&cached)?;
-        return Ok(false);
-    }
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != size {
-        remove_file(&cached)?;
-        return Ok(false);
-    }
-    if sha256(&fs::read(&cached)?) != sha {
-        remove_file(&cached)?;
-        return Ok(false);
-    }
+    let (url, _, _) = transfer(manifest);
     let incoming = cfg.k_state.join("incoming");
     ensure_dir(&incoming)?;
     let part = partial_path(&incoming, url);
