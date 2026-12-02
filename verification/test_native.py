@@ -1905,7 +1905,7 @@ class InstallerContract(unittest.TestCase):
             output = log.read()
         self.assertEqual(result.returncode, 0, output)
         self.assertNotIn("console window title", output)
-        self.assertEqual(machine.live()["version"], "1.0.0")
+        self.assertEqual(machine.product(["--version"]).stdout.strip(), "1.0.0")
         self.assertEqual((machine.home / "fixture-setup").read_text(), '/my-server --machine m  1 x \\"y')
 
     @unittest.skipUnless(WINDOWS, "install.ps1 is the Windows entry script")
