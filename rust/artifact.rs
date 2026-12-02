@@ -1948,6 +1948,7 @@ mod retry_tests {
     }
 
     /// The prefetched package's path for `manifest`.
+    #[cfg(unix)]
     fn cached(cfg: &Config, manifest: &Manifest) -> PathBuf {
         crate::prefetch::root(cfg)
             .join(&manifest.version)
