@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import tomllib
 
@@ -92,6 +93,55 @@ def rust_triple(target):
     return LINUX_MUSL_TRIPLES.get(target)
 
 
+# DLLs a binary must not import on Windows: the VC++ runtime is not part of
+# Windows, and the UCRT forwarders mean a dynamically linked C runtime.
+WINDOWS_CRT_DLL_PREFIXES = ("vcruntime", "msvcp", "ucrtbase", "api-ms-win-crt-")
+
+
+def pe_imported_dlls(data):
+    """Names of the DLLs a PE image imports (lower case), from its import table."""
+    if data[:2] != b"MZ":
+        raise ValueError("not a PE image")
+    (pe,) = struct.unpack_from("<I", data, 0x3C)
+    if data[pe:pe + 4] != b"PE\0\0":
+        raise ValueError("not a PE image")
+    sections_count, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
+    optional = pe + 24
+    (magic,) = struct.unpack_from("<H", data, optional)
+    directories = optional + (112 if magic == 0x20B else 96)
+    import_rva, _ = struct.unpack_from("<II", data, directories + 8)
+    sections = []
+    for index in range(sections_count):
+        entry = optional + optional_size + index * 40
+        virtual_size, virtual_address, raw_size, raw_offset = struct.unpack_from("<IIII", data, entry + 8)
+        sections.append((virtual_address, max(virtual_size, raw_size), raw_offset))
+
+    def offset(rva):
+        for virtual_address, size, raw_offset in sections:
+            if virtual_address <= rva < virtual_address + size:
+                return rva - virtual_address + raw_offset
+        raise ValueError(f"RVA {rva:#x} is in no section")
+
+    names = []
+    if import_rva == 0:
+        return names
+    descriptor = offset(import_rva)
+    while True:
+        fields = struct.unpack_from("<IIIII", data, descriptor)
+        if not any(fields):
+            return names
+        start = offset(fields[3])
+        names.append(data[start:data.index(b"\0", start)].decode("ascii").lower())
+        descriptor += 20
+
+
+def assert_static_windows_crt(binary):
+    """A Windows binary must start on a clean Windows: no C runtime DLL imports."""
+    linked = [name for name in pe_imported_dlls(Path(binary).read_bytes()) if name.startswith(WINDOWS_CRT_DLL_PREFIXES)]
+    if linked:
+        raise ValueError(f"Windows binary imports the C runtime ({', '.join(linked)}), which a clean Windows lacks: {binary}")
+
+
 def assert_portable_linux(binary):
     """A Linux installer must carry no glibc version references at all."""
     data = Path(binary).read_bytes()
@@ -115,6 +165,7 @@ def build(output, fixtures=False):
         launcher = built / "raft-computer-launch.exe"
         if not launcher.is_file() or launcher.stat().st_size == 0:
             raise ValueError("the Windows launcher was not built")
+        assert_static_windows_crt(launcher)
         environment["RAFT_COMPUTER_LAUNCHER_EXE"] = str(launcher)
     target_args = ["--target", triple] if triple else []
     # The published installer is built on its own, never with the
@@ -130,6 +181,8 @@ def build(output, fixtures=False):
     binary.chmod(0o755)
     if triple:
         assert_portable_linux(binary)
+    if target.startswith("win32-"):
+        assert_static_windows_crt(binary)
     assert_no_fixture_hooks(binary)
     sign(binary)
     if fixtures:
