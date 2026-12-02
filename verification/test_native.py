@@ -1888,6 +1888,26 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(result.returncode == 0, works, result.stdout + result.stderr)
 
     @unittest.skipUnless(WINDOWS, "install.ps1 is the Windows entry script")
+    def test_windows_entry_script_installs_without_a_console(self):
+        # Windows PowerShell sets the console title while `&` runs a program;
+        # with no console that threw before the installer started and nothing
+        # was installed. Detached, the script starts its programs directly, and
+        # an argument with a space arrives intact.
+        extra = {"RAFT_COMPUTER_INSTALLER_RELEASE_BASE": self.server.base + "/installer"}
+        machine = self.machine()
+        with tempfile.TemporaryFile("w+") as log:
+            result = subprocess.run(
+                machine.command(["--version", "1.0.0", "--setup", "/my-server", "--machine", "m 1"], bootstrap=True),
+                env=machine.env(extra), text=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                timeout=180, creationflags=subprocess.DETACHED_PROCESS)
+            log.seek(0)
+            output = log.read()
+        self.assertEqual(result.returncode, 0, output)
+        self.assertNotIn("console window title", output)
+        self.assertEqual(machine.live()["version"], "1.0.0")
+        self.assertEqual((machine.home / "fixture-setup").read_text(), "/my-server --machine m 1")
+
+    @unittest.skipUnless(WINDOWS, "install.ps1 is the Windows entry script")
     def test_windows_entry_script_setup_by_argument_and_by_env(self):
         extra = {"RAFT_COMPUTER_INSTALLER_RELEASE_BASE": self.server.base + "/installer"}
         # Run as a file: everything after --setup goes to setup.
