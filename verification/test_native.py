@@ -1888,6 +1888,40 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(result.returncode == 0, works, result.stdout + result.stderr)
 
     @unittest.skipUnless(WINDOWS, "install.ps1 is the Windows entry script")
+    def test_windows_entry_script_quotes_arguments_as_windows_parses_them(self):
+        # With no console, install.ps1 starts the installer and raft-computer
+        # through Process.Start, building one command line with QuoteArg. Each
+        # argument must come back whole from CommandLineToArgvW, the parser
+        # the native executables use. (No CI runner here lacks a console, so
+        # the no-console path itself is checked on a TestBed machine.)
+        import base64
+        import ctypes
+        from ctypes import wintypes
+        text = (DIST / "install.ps1").read_text(encoding="utf-8")
+        function = re.search(r"^  function QuoteArg\(.*?^  \}$", text, re.S | re.M)
+        self.assertIsNotNone(function)
+        cases = ["plain", "", "m  1", "two words", 'x \\"y', 'say "hi"', "C:\\Program Files\\Raft\\",
+                 "trailing\\", "a\\\\b", '"', "\\\\server\\share", "--machine=it's-$(x)"]
+        # A variable, so Windows PowerShell enumerates the parsed array.
+        script = function.group(0) + "\n$cases = $env:QUOTE_CASES | ConvertFrom-Json\n($cases | ForEach-Object { QuoteArg $_ }) -join ' '"
+        powershell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        result = subprocess.run([powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            env={**os.environ, "QUOTE_CASES": json.dumps(cases)}, text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        command_line = "installer.exe " + result.stdout.rstrip("\r\n")
+        parse = ctypes.windll.shell32.CommandLineToArgvW
+        parse.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+        parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+        count = ctypes.c_int()
+        argv = parse(command_line, ctypes.byref(count))
+        try:
+            parsed = [argv[index] for index in range(1, count.value)]
+        finally:
+            ctypes.windll.kernel32.LocalFree(argv)
+        self.assertEqual(parsed, cases, command_line)
+
+    @unittest.skipUnless(WINDOWS, "install.ps1 is the Windows entry script")
     def test_windows_entry_script_setup_by_argument_and_by_env(self):
         extra = {"RAFT_COMPUTER_INSTALLER_RELEASE_BASE": self.server.base + "/installer"}
         # Run as a file: everything after --setup goes to setup.

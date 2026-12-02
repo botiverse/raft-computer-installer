@@ -161,16 +161,49 @@ try {
     $env:RAFT_COMPUTER_NO_MODIFY_PATH -ne '1' -and
     $installedDir.TrimEnd('\') -ieq (Join-Path $userHome '.local\bin').TrimEnd('\')
   if ($sessionPath) { $env:RAFT_COMPUTER_SESSION_PATH = '1' }
-  & $cli $command @argv
-  $code = $LASTEXITCODE
+  # Windows PowerShell 5.1 sets the console window title while `&` runs a
+  # native program. With no console (started detached, or by
+  # Start-Process -NoNewWindow with redirected streams) that throws a
+  # HostException before the program starts, and nothing is installed. So
+  # probe the title once; when it cannot be set, start the programs with
+  # Process.Start instead, which inherits the same standard handles.
+  $viaHost = $true
+  try { $Host.UI.RawUI.WindowTitle = $Host.UI.RawUI.WindowTitle } catch { $viaHost = $false }
+  function QuoteArg([string]$arg) {
+    # CommandLineToArgvW quoting, which the native executables parse.
+    if ($arg.Length -gt 0 -and $arg -notmatch '[\s"]') { return $arg }
+    $quoted = New-Object Text.StringBuilder
+    [void]$quoted.Append('"')
+    $slashes = 0
+    foreach ($ch in $arg.ToCharArray()) {
+      if ($ch -eq [char]92) { $slashes++; continue }
+      if ($ch -eq [char]34) { [void]$quoted.Append([char]92, 2 * $slashes + 1) } elseif ($slashes) { [void]$quoted.Append([char]92, $slashes) }
+      $slashes = 0
+      [void]$quoted.Append($ch)
+    }
+    if ($slashes) { [void]$quoted.Append([char]92, 2 * $slashes) }
+    [void]$quoted.Append('"')
+    return $quoted.ToString()
+  }
+  function StartNative([string]$file, [string[]]$arguments, [bool]$quiet = $false) {
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $file
+    $info.Arguments = (@($arguments | ForEach-Object { QuoteArg $_ }) -join ' ')
+    $info.UseShellExecute = $false
+    if ($quiet) { $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true }
+    $process = [Diagnostics.Process]::Start($info)
+    if ($quiet) { $null = $process.StandardOutput.ReadToEndAsync(); $null = $process.StandardError.ReadToEndAsync() }
+    $process.WaitForExit()
+    return $process.ExitCode
+  }
+  if ($viaHost) { & $cli $command @argv; $code = $LASTEXITCODE } else { $code = StartNative $cli (@($command) + $argv) }
   # Exit 3 means the operation could not be settled in that process: either it
   # stopped part-way (a fresh process resumes it) or it never started changing
   # files (a fresh process re-plans it). Both are what running the same command
   # again does, so do that once here with the same verified binary; the user
   # is never told to run the installer themselves. A second 3 stays 3.
   if ($code -eq 3 -and $command -notin @('status', 'recover', 'help')) {
-    & $cli $command @argv
-    $code = $LASTEXITCODE
+    if ($viaHost) { & $cli $command @argv; $code = $LASTEXITCODE } else { $code = StartNative $cli (@($command) + $argv) }
   }
   if ($code -eq 0 -and $sessionPath) {
     # The new user Path reaches new windows only; give this session the same
@@ -184,16 +217,15 @@ try {
   # what --setup is for, so do it with the version that is there; without one
   # (a first install that failed) the installer's exit stands. As install.sh.
   if ($code -ne 0 -and $null -ne $setupArgs -and (Test-Path -LiteralPath $installed)) {
-    & $installed --version *> $null
-    if ($LASTEXITCODE -eq 0) {
+    if ($viaHost) { & $installed --version *> $null; $versionCode = $LASTEXITCODE } else { $versionCode = StartNative $installed @('--version') $true }
+    if ($versionCode -eq 0) {
       Write-Host '==> Connecting with the Raft Computer already on this machine'
       $code = 0
     }
   }
   if ($code -eq 0 -and $null -ne $setupArgs) {
     Write-Host '==> Setting up Raft Computer'
-    & $installed setup @setupArgs
-    $code = $LASTEXITCODE
+    if ($viaHost) { & $installed setup @setupArgs; $code = $LASTEXITCODE } else { $code = StartNative $installed (@('setup') + $setupArgs) }
   }
 } catch {
   [Console]::Error.WriteLine('Could not start the installation: ' + $_.Exception.Message)
