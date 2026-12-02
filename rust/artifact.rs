@@ -317,12 +317,23 @@ pub async fn acquire_upgrade_candidate(
     manifest: &Manifest,
     phases: &PhaseLog,
 ) -> Result<()> {
+    let downloader = reporting_downloader(phases, CANDIDATE_DOWNLOAD_KEY)?;
+    acquire_upgrade_candidate_with(cfg, manifest, &downloader).await
+}
+
+/// `acquire_upgrade_candidate` with its downloader given (tests use one
+/// that ignores the environment's proxy); the schedule and the bound are
+/// the real ones.
+async fn acquire_upgrade_candidate_with(
+    cfg: &Config,
+    manifest: &Manifest,
+    downloader: &Downloader,
+) -> Result<()> {
     if crate::prefetch::present(cfg, manifest)? {
         return Ok(());
     }
     let ends = Instant::now() + candidate_download_budget(&manifest.release)?;
-    let downloader = reporting_downloader(phases, CANDIDATE_DOWNLOAD_KEY)?;
-    fetch_upgrade_candidate(cfg, manifest, &downloader, &DOWNLOAD_RETRY_DELAYS, ends).await
+    fetch_upgrade_candidate(cfg, manifest, downloader, &DOWNLOAD_RETRY_DELAYS, ends).await
 }
 
 async fn fetch_upgrade_candidate(
@@ -1882,6 +1893,48 @@ mod retry_tests {
         let budget = candidate_download_budget(&gzip).unwrap();
         assert_eq!(budget.as_millis() as u64, single);
         assert_eq!(budget, Duration::from_millis(838_716));
+    }
+
+    /// The upgrade's real schedule and bound: no attempt starts, and the
+    /// download does not end, after `candidate_download_budget`. On paused
+    /// time against a server that never answers, each attempt ends at its
+    /// 30 s first-response timeout. The 64 KiB candidate's budget is about
+    /// 120 s (the floor), which fits three attempts (at 0, 31 and 64 s, the last
+    /// ending at 94 s); the next one (at 103 s, answered by 133 s) would
+    /// not be answered in time. Twice the budget would allow all five.
+    #[tokio::test(start_paused = true)]
+    async fn an_upgrade_candidate_download_starts_no_attempt_past_its_budget() {
+        // Accepts connections (the kernel's backlog) and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let body = body();
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&url, &body);
+        let budget = candidate_download_budget(&manifest.release).unwrap();
+        // The 120 s floor, rounded up by the rate it is reached with.
+        assert!(budget >= Duration::from_secs(120), "{budget:?}");
+        assert!(budget < Duration::from_secs(121), "{budget:?}");
+        let attempts = Arc::new(Mutex::new(0));
+        let counted = attempts.clone();
+        let downloader = Downloader {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            policy: crate::source::downloader().unwrap().policy,
+            report: Some(Arc::new(move |_: &k_carrier::artifact::TransferReport| {
+                *counted.lock().unwrap() += 1
+            })),
+        };
+        assert_eq!(downloader.policy.response_ms, 30_000);
+        let started = Instant::now();
+        let error = acquire_upgrade_candidate_with(&cfg, &manifest, &downloader)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(is_download_failure(&error), "{error}");
+        assert!(elapsed <= budget, "{elapsed:?}");
+        assert!(elapsed >= Duration::from_secs(94), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(95), "{elapsed:?}");
+        assert_eq!(*attempts.lock().unwrap(), 3);
+        drop(listener);
     }
 
     /// A package the service already prefetched is used without a request.
