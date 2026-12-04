@@ -3,7 +3,9 @@
 use crate::{
     Result, computer,
     config::{BIN_NAME, Config, SIDECAR_NAME, platform},
-    report::{CANDIDATE_DOWNLOAD_KEY, PhaseLog, SIDECAR_DOWNLOAD_KEY},
+    report::{
+        CANDIDATE_DOWNLOAD_KEY, DownloadProgress, PhaseLog, ProgressSink, SIDECAR_DOWNLOAD_KEY,
+    },
     source::Manifest,
     version,
 };
@@ -103,17 +105,31 @@ const DOWNLOAD_RETRY_DELAYS: [Duration; 4] = [
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The installer's own downloads for one request (a fresh install's or
-/// repair's support file and Raft Computer; an upgrade's support file):
-/// every attempt and the pauses between them end this long after the first
-/// began. They were unbounded (five attempts of K's size-based budget, ~14
-/// minutes each for the Computer's gzip). An upgrade's candidate is not
-/// bounded by this: K fetches it in one attempt with K's size-based budget
-/// (`release_downloader`).
-pub const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(600);
+/// repair's support file and Raft Computer; an upgrade's support file and
+/// candidate): every attempt and the pauses between them end this long
+/// after the first began, whatever the size. Within it an attempt goes on
+/// as long as bytes arrive (`attempt_policy`: only a `STALL_TIMEOUT` with
+/// no byte ends it) and the next resumes from the partial file, so a slow
+/// but steady link is judged by this cap alone, not by an average rate.
+///
+/// 15 minutes. Before, a fresh install had 600 s and an upgrade's candidate
+/// K's size-based budget (its size over 64 KiB/s plus 30 s: ~838 s for the
+/// Computer's ~53 MB gzip); links slower than that on average failed after
+/// running the whole budget. It is not longer because the first worker is
+/// killed at `supervisor::FIRST_ATTEMPT_BUDGET` (20 minutes), which must
+/// also hold the candidate's preparation (`runner::UPGRADE_HOST_BUDGET_MS`,
+/// 300 s) or an install's two checks: a download cut there would end with
+/// no receipt and no word of how far it got. That budget is not raised
+/// either: the Server gives an upgrade request 30 minutes
+/// (computerUpgradeRequestService.ts UPGRADE_REQUEST_DEADLINE_MS), which
+/// also holds the Computer's fetch of this installer (up to 180 s), the
+/// handover, the restart, the reconnect and a recovery worker.
+pub const DOWNLOAD_CAP: Duration = Duration::from_secs(900);
 
-/// When the installer's downloads for a request that starts them now end.
+/// When the installer's downloads for a request that starts them now end
+/// (`DOWNLOAD_CAP`).
 pub fn download_deadline() -> Instant {
-    Instant::now() + DOWNLOAD_DEADLINE
+    Instant::now() + DOWNLOAD_CAP
 }
 
 /// K's error for a stalled attempt.
@@ -241,15 +257,19 @@ fn remove_partial(partial: &Path) -> Result<()> {
     }
 }
 
+/// A download with the installer's retries whose transfers and progress
+/// are reported to `phases` under `key`.
 async fn download(
-    downloader: &Downloader,
+    phases: &PhaseLog,
+    key: &'static str,
     release: &Release,
     resume_dir: &Path,
     label: &'static str,
     ends: Instant,
 ) -> Result<Vec<u8>> {
     download_with_retries(
-        downloader,
+        &reporting_downloader(phases, key)?,
+        Some(&phases.progress_sink(key)),
         release,
         resume_dir,
         label,
@@ -282,7 +302,8 @@ fn reporting_downloader(phases: &PhaseLog, key: &'static str) -> Result<Download
 /// roots, proxy settings and stall timeout (`source::downloader`), and K's
 /// size-based budget with at least `MINIMUM_ATTEMPT_MS` for its transfer.
 /// K's runner downloads the candidate with this, not with K's own
-/// `Downloader::new()`, in a single attempt.
+/// `Downloader::new()`, in a single attempt, should it refuse the package
+/// the installer downloaded (`acquire_upgrade_candidate`).
 pub fn release_downloader(release: &Release) -> Result<Downloader> {
     let downloader = crate::source::downloader()?;
     Ok(Downloader {
@@ -291,22 +312,11 @@ pub fn release_downloader(release: &Release) -> Result<Downloader> {
     })
 }
 
-/// How long all attempts of an upgrade candidate's download, and the pauses
-/// between them, may take: the budget K's single attempt had
-/// (`release_downloader`: the size over 64 KiB/s plus 30 s, at least 120 s;
-/// ~838 s for the Computer's ~53 MB gzip). Retries spend that budget instead
-/// of adding to it, so an upgrade takes no longer at worst than before and
-/// a link that finishes in 10-14 minutes still succeeds.
-pub fn candidate_download_budget(release: &Release) -> Result<Duration> {
-    let budgets = release_downloader(release)?
-        .policy
-        .budgets(transfer_size(release))?;
-    Ok(Duration::from_millis(budgets.overall_ms))
-}
-
 /// Downloads an upgrade's candidate before K runs, with the installer's
 /// retries (`DOWNLOAD_RETRY_DELAYS`, each attempt resuming from the partial
-/// file) within `candidate_download_budget`, and stores it as the
+/// file) until `ends` (`download_deadline`, shared with the support file
+/// before it, so both together take at most `DOWNLOAD_CAP`; it was K's
+/// size-based budget, ~838 s for the ~53 MB gzip), and stores it as the
 /// prefetched package (`prefetch::store`), which the upgrade then hands to
 /// K (`prefetch::place`): K uses it without a request. K fetched it in one
 /// attempt, so one dropped or slow transfer failed the upgrade.
@@ -322,27 +332,36 @@ pub async fn acquire_upgrade_candidate(
     cfg: &Config,
     manifest: &Manifest,
     phases: &PhaseLog,
+    ends: Instant,
 ) -> Result<Option<crate::Error>> {
     let downloader = reporting_downloader(phases, CANDIDATE_DOWNLOAD_KEY)?;
-    acquire_upgrade_candidate_with(cfg, manifest, &downloader).await
+    let progress = phases.progress_sink(CANDIDATE_DOWNLOAD_KEY);
+    acquire_upgrade_candidate_with(cfg, manifest, &downloader, Some(&progress), ends).await
 }
 
 /// `acquire_upgrade_candidate` with its downloader given (tests use one
-/// that ignores the environment's proxy); the schedule and the bound are
-/// the real ones.
+/// that ignores the environment's proxy); the schedule is the real one.
 async fn acquire_upgrade_candidate_with(
     cfg: &Config,
     manifest: &Manifest,
     downloader: &Downloader,
+    progress: Option<&ProgressSink>,
+    ends: Instant,
 ) -> Result<Option<crate::Error>> {
     let unreadable = match crate::prefetch::present(cfg, manifest) {
         Ok(true) => return Ok(None),
         Ok(false) => None,
         Err(error) => Some(error),
     };
-    let ends = Instant::now() + candidate_download_budget(&manifest.release)?;
-    let unstored =
-        fetch_upgrade_candidate(cfg, manifest, downloader, &DOWNLOAD_RETRY_DELAYS, ends).await?;
+    let unstored = fetch_upgrade_candidate(
+        cfg,
+        manifest,
+        downloader,
+        progress,
+        &DOWNLOAD_RETRY_DELAYS,
+        ends,
+    )
+    .await?;
     Ok(unstored.or(unreadable))
 }
 
@@ -352,6 +371,7 @@ async fn fetch_upgrade_candidate(
     cfg: &Config,
     manifest: &Manifest,
     downloader: &Downloader,
+    progress: Option<&ProgressSink>,
     delays: &[Duration],
     ends: Instant,
 ) -> Result<Option<crate::Error>> {
@@ -361,13 +381,54 @@ async fn fetch_upgrade_candidate(
     let release = &manifest.release;
     // The decoded bytes are not kept: K decodes the package again from the
     // stored file.
-    download_with_retries(downloader, release, &scratch, "Raft Computer", delays, ends).await?;
+    download_with_retries(
+        downloader,
+        progress,
+        release,
+        &scratch,
+        "Raft Computer",
+        delays,
+        ends,
+    )
+    .await?;
     let partial = partial_path(&scratch, transfer_url(release));
     Ok(crate::prefetch::store(cfg, manifest, &partial).err())
 }
 
+/// The bytes of a partial file on disk (none when it is missing).
+fn on_disk(partial: &Path) -> u64 {
+    fs::symlink_metadata(partial).map_or(0, |meta| meta.len())
+}
+
+/// A download failure (`download_failure`) ending with how far the download
+/// got, as raw numbers for machines: `<the failure> [received_bytes=<n>
+/// total_bytes=<n> attempt=<n> elapsed_ms=<n>]`. The failure's own words
+/// stay a prefix, so whatever matches them (`download_stalled`, the Server's
+/// and the Computer's readers of the reason) still does. Other errors pass
+/// through unchanged.
+fn with_progress(error: crate::Error, progress: &DownloadProgress) -> crate::Error {
+    match error {
+        crate::Error::Invalid(message) if message.starts_with(DOWNLOAD_FAILURE) => {
+            invalid(format!("{message} [{}]", progress.fields()))
+        }
+        error => error,
+    }
+}
+
+/// The `[received_bytes=... elapsed_ms=...]` a download failure ends with
+/// (`with_progress`), with its leading space; None without one.
+pub fn progress_suffix(message: &str) -> Option<&str> {
+    let at = message.rfind(" [received_bytes=")?;
+    let suffix = &message[at..];
+    suffix.ends_with(']').then_some(suffix)
+}
+
+/// One download, in up to `delays.len() + 1` attempts until `ends`, each
+/// resuming from the partial file the one before left. After each attempt
+/// its progress goes to `progress`; a failure ends with it (`with_progress`).
 async fn download_with_retries(
     downloader: &Downloader,
+    progress: Option<&ProgressSink>,
     release: &Release,
     resume_dir: &Path,
     label: &'static str,
@@ -377,6 +438,8 @@ async fn download_with_retries(
     let partial = partial_path(resume_dir, transfer_url(release));
     let mut delays = delays.iter();
     let mut restarted_after_forbidden = false;
+    let started = Instant::now();
+    let mut attempts = 0_u32;
     loop {
         let resuming = resumes(&partial, transfer_size(release));
         let attempt = Downloader {
@@ -387,10 +450,25 @@ async fn download_with_retries(
             ),
             report: downloader.report.clone(),
         };
-        let error = match attempt
+        let result = attempt
             .download(release, Some(resume_dir), Some(download_progress(label)))
-            .await
-        {
+            .await;
+        attempts += 1;
+        // K reported the attempt's transfer before it returned; this goes
+        // with it. Measured before a refused resume removes the file.
+        let got = DownloadProgress {
+            received_bytes: match &result {
+                Ok(_) => transfer_size(release),
+                Err(_) => on_disk(&partial),
+            },
+            total_bytes: transfer_size(release),
+            attempt: attempts,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+        if let Some(progress) = progress {
+            progress(&got);
+        }
+        let error = match result {
             Ok(bytes) => return Ok(bytes),
             Err(error) => error,
         };
@@ -419,7 +497,7 @@ async fn download_with_retries(
                 eprintln!("The {label} download was interrupted; trying again.");
                 tokio::time::sleep(*delay).await;
             }
-            _ => return Err(download_failure(label, release, error)),
+            _ => return Err(with_progress(download_failure(label, release, error), &got)),
         }
     }
 }
@@ -771,7 +849,8 @@ pub async fn acquire_sidecar(
             let path = dir.join(SIDECAR_NAME);
             if !fs::read(&path).is_ok_and(|bytes| verify(&bytes, identity).is_ok()) {
                 let bytes = download(
-                    &reporting_downloader(phases, SIDECAR_DOWNLOAD_KEY)?,
+                    phases,
+                    SIDECAR_DOWNLOAD_KEY,
                     release,
                     &dir,
                     "Raft Computer support file",
@@ -809,7 +888,8 @@ pub async fn acquire(
     let ends = download_deadline();
     let sidecar = acquire_sidecar(cfg, manifest, ends, phases).await?;
     let bytes = download(
-        &reporting_downloader(phases, CANDIDATE_DOWNLOAD_KEY)?,
+        phases,
+        CANDIDATE_DOWNLOAD_KEY,
         &manifest.release,
         &scratch,
         "Raft Computer",
@@ -850,7 +930,8 @@ pub async fn acquire_repair(
     ensure_dir(&cfg.scratch())?;
     let ends = download_deadline();
     let bytes = download(
-        &reporting_downloader(phases, CANDIDATE_DOWNLOAD_KEY)?,
+        phases,
+        CANDIDATE_DOWNLOAD_KEY,
         &manifest.release,
         &cfg.scratch(),
         "Raft Computer",
@@ -866,7 +947,8 @@ pub async fn acquire_repair(
     let sidecar = match &manifest.sidecar {
         Some(release) => {
             let bytes = download(
-                &reporting_downloader(phases, SIDECAR_DOWNLOAD_KEY)?,
+                phases,
+                SIDECAR_DOWNLOAD_KEY,
                 release,
                 &cfg.scratch(),
                 "Raft Computer support file",
@@ -1195,7 +1277,7 @@ mod retry_tests {
 
     /// Write the status line and headers for `request` (200, or 206 for a
     /// Range header) and return the body bytes that answer it.
-    fn head<'a>(stream: &mut TcpStream, request: &str, body: &'a [u8]) -> &'a [u8] {
+    fn head<'a>(stream: &mut impl Write, request: &str, body: &'a [u8]) -> &'a [u8] {
         let offset = request
             .lines()
             .find_map(|line| line.strip_prefix("range: bytes="))
@@ -1253,7 +1335,7 @@ mod retry_tests {
     const RESUMED: &str = "range: bytes=20000-";
 
     async fn fetch(server: &Server, body: &[u8], dir: &Path) -> Result<Vec<u8>> {
-        fetch_within(server, body, dir, DOWNLOAD_DEADLINE).await
+        fetch_within(server, body, dir, DOWNLOAD_CAP).await
     }
 
     async fn fetch_within(
@@ -1264,6 +1346,7 @@ mod retry_tests {
     ) -> Result<Vec<u8>> {
         download_with_retries(
             &downloader(),
+            None,
             &release(&server.url, body),
             dir,
             "Raft Computer support file",
@@ -1363,7 +1446,8 @@ mod retry_tests {
         let label = "Raft Computer";
         let downloader = downloader();
         let ends = download_deadline();
-        let fetched = download_with_retries(&downloader, &release, dir.path(), label, &retry, ends);
+        let fetched =
+            download_with_retries(&downloader, None, &release, dir.path(), label, &retry, ends);
         let error = fetched.await.unwrap_err();
         assert!(error.to_string().contains("HTTP 416"), "{error}");
         assert_eq!(server.requests().len(), 2);
@@ -1491,20 +1575,40 @@ mod retry_tests {
         };
         let error = download_with_retries(
             &downloader,
+            Some(&phases.progress_sink(SIDECAR_DOWNLOAD_KEY)),
             &release(&server.url, &body),
             dir.path(),
             "Raft Computer support file",
             &NO_WAIT,
-            Instant::now() + DOWNLOAD_DEADLINE,
+            Instant::now() + DOWNLOAD_CAP,
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("HTTP 404"), "{error}");
+        let error = error.to_string();
+        assert!(error.contains("HTTP 404"), "{error}");
+        // The failure ends with how far the download got: the 1000 bytes
+        // the stalled attempt left on disk, of 65536, after two attempts.
+        let (sentence, fields) = error.split_once(" [").unwrap();
+        assert!(
+            sentence.ends_with(": the server returned HTTP 404 Not Found"),
+            "{error}"
+        );
+        let elapsed = fields
+            .strip_prefix("received_bytes=1000 total_bytes=65536 attempt=2 elapsed_ms=")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("{error}"));
+        assert!(elapsed.parse::<u64>().unwrap() >= 500, "{error}");
+        assert_eq!(
+            progress_suffix(&error),
+            Some(format!(" [{fields}").as_str())
+        );
         let mut detail = std::collections::BTreeMap::new();
         phases.drain_into(&mut detail);
         let line = &detail[SIDECAR_DOWNLOAD_KEY];
         assert!(
-            line.starts_with("no cf-ray, HTTP 404, ") && line.ends_with(" ms"),
+            line.starts_with("no cf-ray, HTTP 404, ")
+                && line
+                    .contains(" ms, received_bytes=1000 total_bytes=65536 attempt=2 elapsed_ms="),
             "{line}"
         );
         assert!(!detail.contains_key(CANDIDATE_DOWNLOAD_KEY));
@@ -1609,7 +1713,7 @@ mod retry_tests {
         let dir = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();
         let error = fetch(&server, &body, dir.path()).await.unwrap_err();
-        // Five attempts of 500 ms each, far from the 10-minute deadline.
+        // Five attempts of 500 ms each, far from the deadline.
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -1617,11 +1721,28 @@ mod retry_tests {
         );
         assert!(is_download_failure(&error), "{error}");
         assert!(download_stalled(&error.to_string()), "{error}");
+        let text = error.to_string();
+        let sentence = format!(
+            "Could not download Raft Computer support file from {}: the download stopped receiving data for 30 s; check this computer's internet connection",
+            server.url
+        );
+        // The sentence, then exactly how far it got: 50000 bytes on disk
+        // (five times 10000, each attempt resuming) of 65536, five attempts.
+        let elapsed = text
+            .strip_prefix(&format!(
+                "{sentence} [received_bytes=50000 total_bytes=65536 attempt=5 elapsed_ms="
+            ))
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(elapsed.parse::<u64>().unwrap() < 10_000, "{text}");
+        // A stall's receipt reason is its fixed text, then the same fields.
+        let (_, (code, reason)) = crate::operation::failed_untouched(&error, "1.48.0");
+        assert_eq!(code, crate::report::FailureCode::DownloadStalled);
         assert_eq!(
-            error.to_string(),
+            reason,
             format!(
-                "Could not download Raft Computer support file from {}: the download stopped receiving data for 30 s; check this computer's internet connection",
-                server.url
+                "The Raft Computer download stopped receiving data. Check this computer's internet connection and try again.{}",
+                progress_suffix(&text).unwrap()
             )
         );
         let requests = server.requests();
@@ -1671,9 +1792,9 @@ mod retry_tests {
         );
         assert!(!download_stalled(&error.to_string()), "{error}");
         assert!(
-            error
-                .to_string()
-                .ends_with("the connection was too slow to finish the download in time"),
+            error.to_string().contains(
+                "the connection was too slow to finish the download in time [received_bytes="
+            ),
             "{error}"
         );
         assert_eq!(server.requests().len(), 1);
@@ -1707,14 +1828,26 @@ mod retry_tests {
         assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
         assert!(
-            error
-                .to_string()
-                .ends_with("the connection was too slow to finish the download in time"),
+            error.to_string().contains(
+                "the connection was too slow to finish the download in time [received_bytes="
+            ),
             "{error}"
         );
         let requests = server.requests();
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(requests[1].contains("range: bytes=10240-"), "{requests:?}");
+        // The bytes received count the resumed prefix: the partial file.
+        let partial = fs::metadata(partial_path(dir.path(), &server.url))
+            .unwrap()
+            .len();
+        assert!(partial > 10_240, "{partial}");
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!(
+                " [received_bytes={partial} total_bytes=65536 attempt=2 elapsed_ms="
+            )),
+            "{text}"
+        );
     }
 
     /// An attempt is bounded by what is left of the deadline, whatever the
@@ -1727,7 +1860,7 @@ mod retry_tests {
         let default = TransferPolicy::default();
         assert!(default.budgets(53_000_000).unwrap().overall_ms > 13 * 60_000);
         for size in [1024 * 1024_u64, 5 * 1024 * 1024, 53_000_000, 150_000_000] {
-            for remaining in [DOWNLOAD_DEADLINE, Duration::from_secs(45)] {
+            for remaining in [DOWNLOAD_CAP, Duration::from_secs(45)] {
                 let budgets = attempt_policy(policy, remaining).budgets(size).unwrap();
                 assert_eq!(budgets.overall_ms, remaining.as_millis() as u64, "{size}");
                 assert_eq!(budgets.response_ms, policy.response_ms);
@@ -1786,10 +1919,11 @@ mod retry_tests {
         let server = Server::start(body.clone(), script);
         let (_dir, cfg) = upgrade_cfg();
         let manifest = upgrade_manifest(&server.url, &body);
-        let ends = Instant::now() + DOWNLOAD_DEADLINE;
-        let unusable = fetch_upgrade_candidate(&cfg, &manifest, &downloader(), &NO_WAIT, ends)
-            .await
-            .unwrap();
+        let ends = Instant::now() + DOWNLOAD_CAP;
+        let unusable =
+            fetch_upgrade_candidate(&cfg, &manifest, &downloader(), None, &NO_WAIT, ends)
+                .await
+                .unwrap();
         assert!(unusable.is_none(), "{unusable:?}");
         let requests = server.requests();
         assert_eq!(requests.len(), 3, "{requests:?}");
@@ -1829,8 +1963,8 @@ mod retry_tests {
         let server = Server::start(body.clone(), script);
         let (_dir, cfg) = upgrade_cfg();
         let manifest = upgrade_manifest(&server.url, &body);
-        let ends = Instant::now() + DOWNLOAD_DEADLINE;
-        let error = fetch_upgrade_candidate(&cfg, &manifest, &downloader(), &NO_WAIT, ends)
+        let ends = Instant::now() + DOWNLOAD_CAP;
+        let error = fetch_upgrade_candidate(&cfg, &manifest, &downloader(), None, &NO_WAIT, ends)
             .await
             .unwrap_err();
         assert_eq!(server.requests().len(), 5);
@@ -1841,10 +1975,15 @@ mod retry_tests {
             reason.starts_with("Could not download Raft Computer from http://127.0.0.1:"),
             "{reason}"
         );
+        let (sentence, fields) = reason.split_once(" [").unwrap();
         assert!(
-            reason.ends_with(
-                ": the server returned HTTP 503 Service Unavailable. Nothing was changed."
-            ),
+            sentence.ends_with(": the server returned HTTP 503 Service Unavailable"),
+            "{reason}"
+        );
+        // The 20000 bytes of the first attempt stay on disk.
+        assert!(
+            fields.starts_with("received_bytes=20000 total_bytes=65536 attempt=5 elapsed_ms=")
+                && fields.ends_with("]. Nothing was changed."),
             "{reason}"
         );
         assert!(line.ends_with("Nothing was changed. Run the same install command again."));
@@ -1868,10 +2007,16 @@ mod retry_tests {
         let manifest = upgrade_manifest(&server.url, &body);
         let started = Instant::now();
         let deadline = Duration::from_millis(1500);
-        let error =
-            fetch_upgrade_candidate(&cfg, &manifest, &downloader(), &NO_WAIT, started + deadline)
-                .await
-                .unwrap_err();
+        let error = fetch_upgrade_candidate(
+            &cfg,
+            &manifest,
+            &downloader(),
+            None,
+            &NO_WAIT,
+            started + deadline,
+        )
+        .await
+        .unwrap_err();
         let elapsed = started.elapsed();
         assert!(elapsed >= deadline, "{elapsed:?}");
         assert!(elapsed < deadline + Duration::from_secs(1), "{elapsed:?}");
@@ -1884,46 +2029,251 @@ mod retry_tests {
         );
     }
 
-    /// The candidate's deadline is the budget K's single attempt had, so
-    /// retries do not lengthen an upgrade's worst case.
-    #[test]
-    fn an_upgrade_candidate_gets_the_budget_of_ks_single_attempt() {
-        let mut gzip = release("https://hands.example/raw", b"x");
-        gzip.gzip = Some(k_carrier::artifact::Representation {
-            url: "https://hands.example/raw.gz".into(),
-            sha256: "0".repeat(64),
-            size: 53_000_000,
+    /// Serves `body` from this runtime, `piece` bytes every `pause` (of
+    /// tokio's clock, paused in the tests that use it), answering a Range
+    /// request with 206 like `head`. Returns the URL.
+    async fn trickling_server(body: Vec<u8>, piece: usize, pause: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                // Each piece goes out when written: with Nagle's algorithm
+                // a small piece would wait for an acknowledgement in real
+                // time while the paused clock runs on to a stall.
+                stream.set_nodelay(true).unwrap();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    while !request.ends_with(b"\r\n\r\n")
+                        && stream.read(&mut byte).await.unwrap_or(0) == 1
+                    {
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let mut header = Vec::new();
+                    let rest = head(&mut header, &request, &body);
+                    if stream.write_all(&header).await.is_err() {
+                        return;
+                    }
+                    for part in rest.chunks(piece) {
+                        tokio::time::sleep(pause).await;
+                        if stream.write_all(part).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
         });
-        let single = release_downloader(&gzip)
-            .unwrap()
-            .policy
-            .budgets(53_000_000)
-            .unwrap()
-            .overall_ms;
-        let budget = candidate_download_budget(&gzip).unwrap();
-        assert_eq!(budget.as_millis() as u64, single);
-        assert_eq!(budget, Duration::from_millis(838_716));
+        url
     }
 
-    /// The upgrade's real schedule and bound: no attempt starts, and the
-    /// download does not end, after `candidate_download_budget`. On paused
-    /// time against a server that never answers, each attempt ends at its
-    /// 30 s first-response timeout. The 64 KiB candidate's budget is about
-    /// 120 s (the floor), which fits three attempts (at 0, 31 and 64 s, the last
-    /// ending at 94 s); the next one (at 103 s, answered by 133 s) would
-    /// not be answered in time. Twice the budget would allow all five.
+    /// Runs `future` while moving the paused clock on by hand, 50 ms at a
+    /// time, and never lets the runtime go idle. Left to itself, a paused
+    /// runtime with nothing ready jumps to the next timer even while bytes
+    /// are on their way over loopback, so a client's 30 s timeout fires
+    /// before it sees a request or a piece the server already sent.
+    async fn with_running_clock<F: std::future::Future>(future: F) -> F::Output {
+        let clock = async {
+            loop {
+                // Real time for the kernel to deliver what was written.
+                std::thread::sleep(Duration::from_micros(100));
+                tokio::time::advance(Duration::from_millis(50)).await;
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            output = future => output,
+            () = clock => unreachable!(),
+        }
+    }
+
+    /// `received_bytes`, `attempt` and `elapsed_ms` of a failure that ends
+    /// with exactly ` [received_bytes=<n> total_bytes=65536 attempt=<n>
+    /// elapsed_ms=<n>]` (`with_progress`): raw numbers and nothing else.
+    fn progress_fields(text: &str) -> (u64, u32, u64) {
+        let suffix = progress_suffix(text).unwrap_or_else(|| panic!("{text}"));
+        let fields = suffix
+            .strip_prefix(" [")
+            .and_then(|fields| fields.strip_suffix(']'))
+            .unwrap();
+        let values: Vec<(&str, &str)> = fields
+            .split(' ')
+            .map(|field| field.split_once('=').unwrap())
+            .collect();
+        let names: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            ["received_bytes", "total_bytes", "attempt", "elapsed_ms"],
+            "{text}"
+        );
+        assert!(
+            values
+                .iter()
+                .all(|(_, value)| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())),
+            "{text}"
+        );
+        assert_eq!(values[1].1, "65536", "{text}");
+        (
+            values[0].1.parse().unwrap(),
+            values[2].1.parse().unwrap(),
+            values[3].1.parse().unwrap(),
+        )
+    }
+
+    /// The real downloader's policy (30 s first response, 30 s stall) on a
+    /// client that ignores the environment's proxy, reporting to `phases`.
+    fn real_downloader(phases: &PhaseLog) -> Downloader {
+        Downloader {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            policy: crate::source::downloader().unwrap().policy,
+            report: Some(phases.transfer_sink(CANDIDATE_DOWNLOAD_KEY)),
+        }
+    }
+
+    /// A link that keeps delivering, however slowly, is not failed by an
+    /// average rate. 512 bytes every 2 s (256 B/s) take 256 s for the 64 KiB
+    /// candidate: K's size-based budget, which bounded every attempt of an
+    /// upgrade's candidate before, was 120 s for it (and ~838 s for the
+    /// ~53 MB gzip, which links under ~64 KiB/s did not finish in). Within
+    /// `DOWNLOAD_CAP` the one attempt runs to the end.
     #[tokio::test(start_paused = true)]
-    async fn an_upgrade_candidate_download_starts_no_attempt_past_its_budget() {
+    async fn a_slow_but_steady_upgrade_candidate_download_succeeds_within_the_cap() {
+        let body = body();
+        let url = trickling_server(body.clone(), 512, Duration::from_secs(2)).await;
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&url, &body);
+        let old_budget = release_downloader(&manifest.release)
+            .unwrap()
+            .policy
+            .budgets(body.len() as u64)
+            .unwrap()
+            .overall_ms;
+        assert!(old_budget < 121_000, "{old_budget}");
+        let phases = PhaseLog::default();
+        let started = Instant::now();
+        let unusable = with_running_clock(acquire_upgrade_candidate_with(
+            &cfg,
+            &manifest,
+            &real_downloader(&phases),
+            Some(&phases.progress_sink(CANDIDATE_DOWNLOAD_KEY)),
+            download_deadline(),
+        ))
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(unusable.is_none(), "{unusable:?}");
+        assert!(crate::prefetch::present(&cfg, &manifest).unwrap());
+        assert!(elapsed >= Duration::from_secs(256), "{elapsed:?}");
+        assert!(
+            elapsed > Duration::from_millis(old_budget) * 2,
+            "{elapsed:?}"
+        );
+        assert!(elapsed < DOWNLOAD_CAP, "{elapsed:?}");
+        let mut detail = std::collections::BTreeMap::new();
+        phases.drain_into(&mut detail);
+        let line = &detail[CANDIDATE_DOWNLOAD_KEY];
+        assert!(
+            line.starts_with("no cf-ray, HTTP 200, 65536 bytes received, ")
+                && line
+                    .contains(" ms, received_bytes=65536 total_bytes=65536 attempt=1 elapsed_ms="),
+            "{line}"
+        );
+    }
+
+    /// The cap still ends a download that is too slow for it: 64 bytes a
+    /// second never stall, and would take 1024 s for 64 KiB. The attempt
+    /// ends at `DOWNLOAD_CAP`, no other starts, and the failure says the
+    /// connection was too slow, then exactly how far it got: the bytes on
+    /// disk, the size, the attempts and the time since the first began.
+    #[tokio::test(start_paused = true)]
+    async fn the_cap_ends_a_download_too_slow_for_it_and_says_how_far_it_got() {
+        let body = body();
+        let url = trickling_server(body.clone(), 64, Duration::from_secs(1)).await;
+        let (_dir, cfg) = upgrade_cfg();
+        let manifest = upgrade_manifest(&url, &body);
+        let phases = PhaseLog::default();
+        let started = Instant::now();
+        let error = with_running_clock(acquire_upgrade_candidate_with(
+            &cfg,
+            &manifest,
+            &real_downloader(&phases),
+            Some(&phases.progress_sink(CANDIDATE_DOWNLOAD_KEY)),
+            started + DOWNLOAD_CAP,
+        ))
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= DOWNLOAD_CAP, "{elapsed:?}");
+        assert!(
+            elapsed < DOWNLOAD_CAP + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+        assert!(is_download_failure(&error), "{error}");
+        let text = error.to_string();
+        let (received, attempt, elapsed_ms) = progress_fields(&text);
+        // The bytes on disk, about 900 pieces of 64 bytes, in one attempt
+        // that ran the whole cap.
+        let on_disk = fs::metadata(partial_path(&cfg.scratch(), &url))
+            .unwrap()
+            .len();
+        assert_eq!(received, on_disk);
+        assert!((56_000..=57_700).contains(&received), "{received}");
+        assert_eq!(attempt, 1);
+        let cap_ms = DOWNLOAD_CAP.as_millis() as u64;
+        // Counted from the first attempt, a clock step after `started`.
+        assert!(
+            (cap_ms - 1000..=cap_ms + 1000).contains(&elapsed_ms),
+            "{text}"
+        );
+        let suffix = format!(
+            " [received_bytes={received} total_bytes=65536 attempt=1 elapsed_ms={elapsed_ms}]"
+        );
+        assert!(
+            text.starts_with("Could not download Raft Computer from http://127.0.0.1:"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                ": the connection was too slow to finish the download in time{suffix}"
+            )),
+            "{text}"
+        );
+        assert!(!download_stalled(&text));
+        // The receipt's reason keeps the classified words as its prefix.
+        let (line, (code, reason)) = crate::operation::failed_untouched(&error, "1.48.0");
+        assert_eq!(code, crate::report::FailureCode::DownloadFailed);
+        assert!(
+            reason.ends_with(&format!(
+                "too slow to finish the download in time{suffix}. Nothing was changed."
+            )),
+            "{reason}"
+        );
+        assert!(line.contains(&suffix), "{line}");
+        let mut detail = std::collections::BTreeMap::new();
+        phases.drain_into(&mut detail);
+        let line = &detail[CANDIDATE_DOWNLOAD_KEY];
+        assert!(
+            line.ends_with(&format!(
+                " ms, received_bytes={received} total_bytes=65536 attempt=1 elapsed_ms={elapsed_ms}"
+            )),
+            "{line}"
+        );
+    }
+
+    /// The upgrade's real schedule under the cap: on paused time against a
+    /// server that never answers, each attempt ends at its 30 s
+    /// first-response timeout, and all five (at 0, 31, 64, 103 and 160 s)
+    /// fit in `DOWNLOAD_CAP`; the failure says so.
+    #[tokio::test(start_paused = true)]
+    async fn an_upgrade_candidate_download_that_is_never_answered_makes_five_attempts() {
         // Accepts connections (the kernel's backlog) and never answers.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file", listener.local_addr().unwrap());
         let body = body();
         let (_dir, cfg) = upgrade_cfg();
         let manifest = upgrade_manifest(&url, &body);
-        let budget = candidate_download_budget(&manifest.release).unwrap();
-        // The 120 s floor, rounded up by the rate it is reached with.
-        assert!(budget >= Duration::from_secs(120), "{budget:?}");
-        assert!(budget < Duration::from_secs(121), "{budget:?}");
         let attempts = Arc::new(Mutex::new(0));
         let counted = attempts.clone();
         let downloader = Downloader {
@@ -1935,15 +2285,22 @@ mod retry_tests {
         };
         assert_eq!(downloader.policy.response_ms, 30_000);
         let started = Instant::now();
-        let error = acquire_upgrade_candidate_with(&cfg, &manifest, &downloader)
-            .await
-            .unwrap_err();
+        let error =
+            acquire_upgrade_candidate_with(&cfg, &manifest, &downloader, None, download_deadline())
+                .await
+                .unwrap_err();
         let elapsed = started.elapsed();
         assert!(is_download_failure(&error), "{error}");
-        assert!(elapsed <= budget, "{elapsed:?}");
-        assert!(elapsed >= Duration::from_secs(94), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(95), "{elapsed:?}");
-        assert_eq!(*attempts.lock().unwrap(), 3);
+        assert!(elapsed >= Duration::from_secs(190), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(191), "{elapsed:?}");
+        assert_eq!(*attempts.lock().unwrap(), 5);
+        let text = error.to_string();
+        assert!(
+            text.contains(
+                ": the download timed out [received_bytes=0 total_bytes=65536 attempt=5 elapsed_ms="
+            ),
+            "{text}"
+        );
         drop(listener);
     }
 
@@ -1981,10 +2338,16 @@ mod retry_tests {
             return; // root reads anything
         }
         assert!(crate::prefetch::present(&cfg, &manifest).is_err());
-        let unusable = acquire_upgrade_candidate_with(&cfg, &manifest, &downloader())
-            .await
-            .unwrap()
-            .expect("the cache problem");
+        let unusable = acquire_upgrade_candidate_with(
+            &cfg,
+            &manifest,
+            &downloader(),
+            None,
+            download_deadline(),
+        )
+        .await
+        .unwrap()
+        .expect("the cache problem");
         assert_eq!(server.requests().len(), 1, "downloaded");
         assert!(crate::prefetch::present(&cfg, &manifest).unwrap(), "stored");
         let mut detail = std::collections::BTreeMap::new();
@@ -2012,10 +2375,16 @@ mod retry_tests {
         if !refused(&version_dir) {
             return; // root writes anywhere
         }
-        let unusable = acquire_upgrade_candidate_with(&cfg, &manifest, &downloader())
-            .await
-            .unwrap()
-            .expect("the cache problem");
+        let unusable = acquire_upgrade_candidate_with(
+            &cfg,
+            &manifest,
+            &downloader(),
+            None,
+            download_deadline(),
+        )
+        .await
+        .unwrap()
+        .expect("the cache problem");
         let mut detail = std::collections::BTreeMap::new();
         crate::operation::record_prefetch_error(&mut detail, &unusable);
         assert!(
@@ -2046,7 +2415,7 @@ mod retry_tests {
         fs::create_dir_all(cached.parent().unwrap()).unwrap();
         fs::write(&cached, &body).unwrap();
         let phases = PhaseLog::default();
-        let unusable = acquire_upgrade_candidate(&cfg, &manifest, &phases)
+        let unusable = acquire_upgrade_candidate(&cfg, &manifest, &phases, download_deadline())
             .await
             .unwrap();
         assert!(unusable.is_none(), "{unusable:?}");

@@ -236,44 +236,54 @@ mod tests {
 
     /// The first worker's worst case for an upgrade, honestly summed. It
     /// does NOT fit: every bound below may run to its end, and their sum is
-    /// about 46 minutes against the worker's 20. This was already so before
-    /// the download deadline (the support file then had no bound at all);
-    /// a worker that runs out is followed by recovery workers. Typical runs
-    /// fit: the candidate download is the only long part (up to ~14 minutes
-    /// for the gzip), preparation and the handover take 1-3 minutes.
+    /// about 39 minutes against the worker's 20. This was already so before
+    /// (~46 minutes: the support file and the candidate had 600 s and
+    /// ~838 s each); a worker that runs out is followed by recovery
+    /// workers. What precedes K does fit: the support file's and the
+    /// candidate's downloads share one `DOWNLOAD_CAP` (`artifact::
+    /// download_deadline`), and with the candidate's preparation they take
+    /// at most the worker's 20 minutes, so a download that runs out of time
+    /// ends with its own failure and receipt, not with the worker killed.
     #[test]
     fn an_upgrade_worst_case_overruns_the_first_worker() {
         use std::time::Duration;
-        // acquire_sidecar, before K, in the same worker (DOWNLOAD_DEADLINE).
-        let support_file = crate::artifact::DOWNLOAD_DEADLINE;
-        // All attempts of the installer's download of the ~53 MB gzip
-        // before K, bounded by what K's single attempt had (K then uses it
+        // acquire_sidecar and the candidate's download before K, in the
+        // same worker, sharing one deadline (K then uses the candidate
         // without a request).
-        let candidate = crate::artifact::candidate_download_budget(&release(53_000_000)).unwrap();
+        let downloads = crate::artifact::DOWNLOAD_CAP;
         let preparation = Duration::from_millis(UPGRADE_HOST_BUDGET_MS);
         // k-carrier engine.rs upgrade: probe, quiesce, stop, start, probe and
         // resume are CommandHost calls of up to 120 s each; the readback is
         // bounded by the host budget.
         let handover = Duration::from_secs(6 * 120) + preparation;
-        let worst = support_file + candidate + preparation + handover;
-        assert_eq!(worst.as_secs(), 600 + 838 + 300 + 1020);
+        let worst = downloads + preparation + handover;
+        assert_eq!(worst.as_secs(), 900 + 300 + 1020);
         assert!(worst > crate::supervisor::FIRST_ATTEMPT_BUDGET, "{worst:?}");
-        // Without the support file and the handover's worst case, the
-        // candidate and its preparation alone fit.
-        assert!(candidate + preparation <= crate::supervisor::FIRST_ATTEMPT_BUDGET);
+        // Without the handover's worst case, the downloads and the
+        // candidate's preparation fit.
+        assert!(downloads + preparation <= crate::supervisor::FIRST_ATTEMPT_BUDGET);
+        // K's own single-attempt fallback (`release_downloader`) keeps its
+        // size-based budget, below the cap, for the ~53 MB gzip.
+        let fallback = crate::artifact::release_downloader(&release(53_000_000))
+            .unwrap()
+            .policy
+            .budgets(53_000_000)
+            .unwrap()
+            .overall_ms;
+        assert_eq!(fallback, 838_716);
     }
 
     /// A fresh install's or repair's downloads share one deadline; with the
     /// candidate check and the check of the published program they leave
-    /// 350 s of the first worker for the stop, the swap and the start
+    /// 50 s of the first worker for the stop, the swap and the start
     /// (whose own bounds this does not model).
     #[test]
     fn an_install_s_downloads_and_checks_fit_the_first_worker() {
         let check = crate::computer::FIRST_RUN_BUDGET + std::time::Duration::from_secs(5);
-        let used = crate::artifact::DOWNLOAD_DEADLINE + check * 2;
+        let used = crate::artifact::DOWNLOAD_CAP + check * 2;
         assert_eq!(
             (crate::supervisor::FIRST_ATTEMPT_BUDGET - used).as_secs(),
-            350
+            50
         );
     }
 
