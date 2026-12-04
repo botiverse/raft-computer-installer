@@ -624,6 +624,9 @@ async fn upgrade(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
     let preparing = Instant::now();
     let prepares = matches!(plan.phase, Phase::Preparing | Phase::Ready);
     let phases = report::PhaseLog::default();
+    // One deadline for the support file and the candidate, as for a fresh
+    // install's downloads: together they take at most DOWNLOAD_CAP.
+    let downloads_end = artifact::download_deadline();
     if plan.phase == Phase::Preparing {
         if recovery {
             return finish(
@@ -649,9 +652,7 @@ async fn upgrade(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
             }
             return finish_up_to_date(cfg, plan).await;
         }
-        let sidecar =
-            artifact::acquire_sidecar(cfg, &plan.manifest, artifact::download_deadline(), &phases)
-                .await;
+        let sidecar = artifact::acquire_sidecar(cfg, &plan.manifest, downloads_end, &phases).await;
         phases.drain_into(&mut plan.detail);
         if sidecar?.is_some() {
             let source = if plan.detail.contains_key(report::SIDECAR_DOWNLOAD_KEY) {
@@ -674,7 +675,8 @@ async fn upgrade(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
         // the upgrade and before K runs; K then uses the stored package. A
         // failure here changed nothing.
         let downloading = Instant::now();
-        let candidate = artifact::acquire_upgrade_candidate(cfg, &plan.manifest, &phases).await;
+        let candidate =
+            artifact::acquire_upgrade_candidate(cfg, &plan.manifest, &phases, downloads_end).await;
         // Not part of `prepare`.
         let downloaded = downloading.elapsed();
         phases.add("download", downloaded);
@@ -1585,9 +1587,14 @@ pub(crate) fn failed_untouched(error: &Error, target: &str) -> (String, (Failure
         "{text}. Nothing was changed. Run the same install command again."
     ));
     if artifact::download_stalled(&text) {
+        // The fixed reason, then how far the download got.
+        let progress = artifact::progress_suffix(&text).unwrap_or_default();
         (
             line,
-            (FailureCode::DownloadStalled, DOWNLOAD_STALLED_REASON.into()),
+            (
+                FailureCode::DownloadStalled,
+                format!("{DOWNLOAD_STALLED_REASON}{progress}"),
+            ),
         )
     } else {
         (

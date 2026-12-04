@@ -79,18 +79,52 @@ pub fn add_phase(detail: &mut BTreeMap<String, String>, phase: &str, elapsed: Du
 /// store's for a release URL that redirects there); the bytes are that
 /// response's body, a resumed prefix not counted. Present only when a
 /// request was sent; on a failed download it is the failed attempt.
+///
+/// A download with the installer's retries (`artifact::download_with_retries`)
+/// appends how far the whole download got after that attempt, as raw
+/// key=value numbers (`DownloadProgress::fields`): `..., 30012 ms,
+/// received_bytes=31200000 total_bytes=53000000 attempt=5 elapsed_ms=900000`.
+/// K's own transfer (`runner::create`) has no such fields.
 pub const CANDIDATE_DOWNLOAD_KEY: &str = "candidateDownload";
 pub const SIDECAR_DOWNLOAD_KEY: &str = "sidecarDownload";
 
-/// The one-line form of a transfer report (`CANDIDATE_DOWNLOAD_KEY`).
-pub fn transfer_line(report: &TransferReport) -> String {
+/// How far one download with retries got after its latest attempt:
+/// `received_bytes` are the bytes on disk (a resumed prefix included; the
+/// whole transfer once it succeeded), `total_bytes` the transfer's size,
+/// `attempt` the attempts made and `elapsed_ms` the time since the first
+/// began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub attempt: u32,
+    pub elapsed_ms: u64,
+}
+
+impl DownloadProgress {
+    /// Raw numbers for machines, without units or rounding:
+    /// `received_bytes=<n> total_bytes=<n> attempt=<n> elapsed_ms=<n>`.
+    pub fn fields(&self) -> String {
+        format!(
+            "received_bytes={} total_bytes={} attempt={} elapsed_ms={}",
+            self.received_bytes, self.total_bytes, self.attempt, self.elapsed_ms
+        )
+    }
+}
+
+pub type ProgressSink = Arc<dyn Fn(&DownloadProgress) + Send + Sync>;
+
+/// The one-line form of a transfer report (`CANDIDATE_DOWNLOAD_KEY`), with
+/// the download's progress when it has one.
+pub fn transfer_line(report: &TransferReport, progress: Option<&DownloadProgress>) -> String {
     let response = match (report.status, &report.cf_ray) {
         (None, _) => "no response".to_owned(),
         (Some(status), Some(ray)) => format!("cf-ray {ray}, HTTP {status}"),
         (Some(status), None) => format!("no cf-ray, HTTP {status}"),
     };
+    let progress = progress.map_or_else(String::new, |progress| format!(", {}", progress.fields()));
     format!(
-        "{response}, {} bytes received, {} ms",
+        "{response}, {} bytes received, {} ms{progress}",
         report.bytes_received, report.elapsed_ms
     )
 }
@@ -105,7 +139,7 @@ pub struct PhaseLog(Arc<Mutex<PhaseState>>);
 struct PhaseState {
     done: Vec<(&'static str, Duration)>,
     open: BTreeMap<&'static str, Instant>,
-    transfers: BTreeMap<&'static str, TransferReport>,
+    transfers: BTreeMap<&'static str, (TransferReport, Option<DownloadProgress>)>,
 }
 
 impl PhaseLog {
@@ -143,19 +177,33 @@ impl PhaseLog {
         })
     }
     /// A sink for a downloader that keeps its last transfer under `key`
-    /// (`CANDIDATE_DOWNLOAD_KEY` or `SIDECAR_DOWNLOAD_KEY`).
+    /// (`CANDIDATE_DOWNLOAD_KEY` or `SIDECAR_DOWNLOAD_KEY`). A new transfer
+    /// drops the progress reported for the one before it.
     pub fn transfer_sink(&self, key: &'static str) -> TransferSink {
         let log = self.clone();
         Arc::new(move |report: &TransferReport| {
-            log.with(|state| state.transfers.insert(key, report.clone()));
+            log.with(|state| state.transfers.insert(key, (report.clone(), None)));
+        })
+    }
+    /// A sink for the progress of a download with retries after each
+    /// attempt, kept with the last transfer under `key` (nothing when no
+    /// transfer was reported there: no request was sent).
+    pub fn progress_sink(&self, key: &'static str) -> ProgressSink {
+        let log = self.clone();
+        Arc::new(move |progress: &DownloadProgress| {
+            log.with(|state| {
+                if let Some((_, kept)) = state.transfers.get_mut(key) {
+                    *kept = Some(*progress);
+                }
+            });
         })
     }
     /// Ends every open phase and moves all timings and transfer reports into
     /// `detail`.
     pub fn drain_into(&self, detail: &mut BTreeMap<String, String>) {
         let transfers = self.with(|state| std::mem::take(&mut state.transfers));
-        for (key, report) in transfers {
-            detail.insert(key.into(), transfer_line(&report));
+        for (key, (report, progress)) in transfers {
+            detail.insert(key.into(), transfer_line(&report, progress.as_ref()));
         }
         let done = self.with(|state| {
             let open = std::mem::take(&mut state.open);
@@ -530,18 +578,18 @@ mod failure_code_tests {
             elapsed_ms: 30_012,
         };
         assert_eq!(
-            transfer_line(&report),
+            transfer_line(&report, None),
             "cf-ray 8f1c2a3b4d5e6f70-SJC, HTTP 200, 1048576 bytes received, 30012 ms"
         );
         report.cf_ray = None;
         assert_eq!(
-            transfer_line(&report),
+            transfer_line(&report, None),
             "no cf-ray, HTTP 200, 1048576 bytes received, 30012 ms"
         );
         report.status = None;
         report.bytes_received = 0;
         assert_eq!(
-            transfer_line(&report),
+            transfer_line(&report, None),
             "no response, 0 bytes received, 30012 ms"
         );
         // The log keeps the last transfer per download and drains once.
@@ -551,11 +599,55 @@ mod failure_code_tests {
         sink(&report);
         let mut detail = BTreeMap::new();
         log.drain_into(&mut detail);
-        assert_eq!(detail[CANDIDATE_DOWNLOAD_KEY], transfer_line(&report));
+        assert_eq!(detail[CANDIDATE_DOWNLOAD_KEY], transfer_line(&report, None));
         assert_eq!(detail.len(), 1);
         let mut again = BTreeMap::new();
         log.drain_into(&mut again);
         assert!(again.is_empty());
+    }
+
+    /// A download with retries appends its progress after the attempt as
+    /// raw key=value numbers; the line before them is unchanged, so a
+    /// reader of the old form still finds its fields.
+    #[test]
+    fn a_transfer_line_carries_the_download_s_progress() {
+        let report = TransferReport {
+            cf_ray: Some("8f1c2a3b4d5e6f70-SJC".into()),
+            status: Some(206),
+            bytes_received: 1_048_576,
+            elapsed_ms: 30_012,
+        };
+        let progress = DownloadProgress {
+            received_bytes: 31_234_567,
+            total_bytes: 53_000_000,
+            attempt: 5,
+            elapsed_ms: 900_000,
+        };
+        assert_eq!(
+            transfer_line(&report, Some(&progress)),
+            "cf-ray 8f1c2a3b4d5e6f70-SJC, HTTP 206, 1048576 bytes received, 30012 ms, received_bytes=31234567 total_bytes=53000000 attempt=5 elapsed_ms=900000"
+        );
+        let log = PhaseLog::default();
+        let progress_sink = log.progress_sink(CANDIDATE_DOWNLOAD_KEY);
+        // Nothing to attach to before a transfer was reported.
+        progress_sink(&progress);
+        let mut detail = BTreeMap::new();
+        log.drain_into(&mut detail);
+        assert!(detail.is_empty());
+        let sink = log.transfer_sink(CANDIDATE_DOWNLOAD_KEY);
+        sink(&report);
+        progress_sink(&progress);
+        log.drain_into(&mut detail);
+        assert_eq!(
+            detail[CANDIDATE_DOWNLOAD_KEY],
+            transfer_line(&report, Some(&progress))
+        );
+        // A later transfer (K's own, after the installer's) has none.
+        sink(&report);
+        progress_sink(&progress);
+        sink(&report);
+        log.drain_into(&mut detail);
+        assert_eq!(detail[CANDIDATE_DOWNLOAD_KEY], transfer_line(&report, None));
     }
 
     #[test]
