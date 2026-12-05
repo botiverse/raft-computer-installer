@@ -2021,7 +2021,10 @@ mod retry_tests {
         // tokio's timer wheel has millisecond resolution and may fire a
         // fraction of a millisecond before the requested instant (seen on
         // arm64: 1.499859s for a 1.5s deadline), so allow a few ms early.
-        assert!(elapsed + Duration::from_millis(5) >= deadline, "{elapsed:?}");
+        assert!(
+            elapsed + Duration::from_millis(5) >= deadline,
+            "{elapsed:?}"
+        );
         assert!(elapsed < deadline + Duration::from_secs(1), "{elapsed:?}");
         assert_eq!(server.requests().len(), 1, "no attempt after the deadline");
         let (_, (code, reason)) = crate::operation::failed_untouched(&error, "1.48.0");
