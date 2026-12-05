@@ -106,7 +106,7 @@ an id nothing was ever started for.
 | Environment | Meaning |
 | --- | --- |
 | `CI`, `RAFT_COMPUTER_NON_INTERACTIVE=1` | Run unattended. Otherwise terminal availability determines whether to ask. |
-| `RAFT_HOME`, fallback `SLOCK_HOME` | Computer's state root; default `~/.slock`. |
+| `RAFT_HOME`, fallback `SLOCK_HOME` | Computer's state root; default `~/.raft`, or `~/.slock` while that directory holds Raft state (machines set up before the rename keep it). |
 | `RAFT_COMPUTER_INSTALL_DIR` | Directory for `raft-computer` and its sidecar; default `~/.local/bin`. For that default, update a supported shell profile or Windows user PATH when needed. Custom directories produce a PATH hint. |
 | `RAFT_COMPUTER_NO_MODIFY_PATH=1` | Leave PATH configuration unchanged. |
 | `RAFT_COMPUTER_HANDS_ORIGIN`, `RAFT_COMPUTER_HANDS_APP` | Product release authority; defaults `https://hands.build` and `raft-computer-cli`. |
@@ -145,21 +145,25 @@ bytes run from the installation directory, outside K's slots.
 
 A download that receives no data for 30 s is stalled and its attempt ends
 (K's idle timeout, now set explicitly). Every download retries up to five
-times, each attempt resuming from the partial file with a Range request. For
-a fresh install's or repair's support file and Raft Computer, and an
-upgrade's support file, all attempts, pauses included, end within 10
-minutes; a slow transfer that keeps receiving data may use all of it. An
-upgrade's candidate is downloaded by the installer before K runs, within the
-budget K's single attempt had (the size over 64 KiB/s plus 30 s: about 14
-minutes for the Computer's gzip), and stored as the prefetched package, which
-K then uses without a request. A download that ends stalled fails with
-`download_stalled`; one that fails otherwise (it runs out of time, the server
-does not answer or answers with an error) fails with `download_failed`, and
-its reason names the cause, such as "the connection was too slow to finish
-the download in time". Nothing was changed either way. The first worker's 20 minutes
-cover a typical upgrade, but not every bound at once: the support file
-(10 min), the candidate (~14), the preparation (5) and the handover (six host
-calls of up to 2 min and a 5-minute read-back) add up to about 46 minutes.
+times, each attempt resuming from the partial file with a Range request. All
+downloads of one install, repair or upgrade (the support file and Raft
+Computer), attempts and pauses included, share one 15-minute cap
+(`DOWNLOAD_CAP`); a slow transfer that keeps receiving data may use all of
+it. An upgrade's candidate is downloaded by the installer before K runs and
+stored as the prefetched package, which K then uses without a request. A
+download that ends stalled fails with `download_stalled`; one that fails
+otherwise (it runs out of time, the server does not answer or answers with an
+error) fails with `download_failed`, and its reason names the cause, such as
+"the connection was too slow to finish the download in time". Either reason
+then carries how far the download got, as raw integers:
+`[received_bytes=<n> total_bytes=<n> attempt=<n> elapsed_ms=<n>]`
+(`received_bytes` includes bytes kept from earlier attempts; `elapsed_ms`
+counts from this file's first attempt, so it can be below the cap when the
+support file used part of it). The transfer lines in the receipt carry the
+same keys. Nothing was changed either way. The cap fits the first worker's
+20 minutes: downloads (15) plus an upgrade's preparation (5), or plus a fresh
+install's two checks; when a download uses the whole cap, the handover after
+it may be finished by the recovery worker.
 
 K verifies and stages an upgrade's candidate before it hands over (and
 downloads it itself when the stored package was refused). When K stops there
