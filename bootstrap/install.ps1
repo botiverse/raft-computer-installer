@@ -109,7 +109,7 @@ try {
     # A redirect off the Hands host is a network (often a company web filter)
     # answering for Hands. Say so with the exact redirect: a retry cannot help.
     $handsHost = ([Uri]$channelUrl).Host
-    if ($release.Host -ne $handsHost) { Fail "the network redirected the request for $channelUrl (HTTP $status) to $($release.AbsoluteUri); a company firewall or proxy may be blocking $handsHost. Ask your network administrator to allow $handsHost and *.r2.cloudflarestorage.com, then run the same command again" }
+    if ($release.Host -ne $handsHost) { Fail "the network redirected the request for $channelUrl (HTTP $status) to $($release.AbsoluteUri); a company firewall or proxy may be blocking $handsHost. Ask your network administrator to allow $handsHost, cdn.hands.build and *.r2.cloudflarestorage.com, then run the same command again" }
     if ($release.Query -or $release.Fragment -or $release.AbsoluteUri -eq $channelUrl) { Fail "invalid installation release redirect ($redirect)" }
     if ($release.AbsolutePath -notmatch ('/releases/[a-zA-Z0-9_-]+/' + [Regex]::Escape($target) + '$')) { Fail "installation release redirect did not freeze a release ($redirect)" }
     $releaseUrl = $release.AbsoluteUri

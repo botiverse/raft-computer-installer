@@ -51,7 +51,7 @@ fn download_failure(label: &str, release: &Release, error: crate::Error) -> crat
         crate::Error::Invalid(message) => {
             if message.starts_with("SHA256_MISMATCH") || message.starts_with("SIZE_MISMATCH") {
                 format!(
-                    "the downloaded file does not match the published release; a company firewall or proxy may have replaced it. Ask your network administrator to allow {host} and *.r2.cloudflarestorage.com"
+                    "the downloaded file does not match the published release; a company firewall or proxy may have replaced it. Ask your network administrator to allow {host}, cdn.hands.build and *.r2.cloudflarestorage.com"
                 )
             } else if let Some(detail) = message.strip_prefix("DOWNLOAD_FAILED: ") {
                 if detail == STALLED_DETAIL {
@@ -2018,7 +2018,10 @@ mod retry_tests {
         .await
         .unwrap_err();
         let elapsed = started.elapsed();
-        assert!(elapsed >= deadline, "{elapsed:?}");
+        // tokio's timer wheel has millisecond resolution and may fire a
+        // fraction of a millisecond before the requested instant (seen on
+        // arm64: 1.499859s for a 1.5s deadline), so allow a few ms early.
+        assert!(elapsed + Duration::from_millis(5) >= deadline, "{elapsed:?}");
         assert!(elapsed < deadline + Duration::from_secs(1), "{elapsed:?}");
         assert_eq!(server.requests().len(), 1, "no attempt after the deadline");
         let (_, (code, reason)) = crate::operation::failed_untouched(&error, "1.48.0");

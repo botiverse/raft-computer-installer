@@ -164,7 +164,7 @@ pub fn shown_url(url: &Url) -> String {
 fn network_redirect(origin: &Url, requested: &Url, status: u16, target: &Url) -> crate::Error {
     let hands = origin.host_str().unwrap_or_default();
     invalid(format!(
-        "{NETWORK_REDIRECT}the request for {} (HTTP {status}) to {}; a company firewall or proxy may be blocking {hands}. Ask your network administrator to allow {hands} and *.r2.cloudflarestorage.com, then run the same install command again.",
+        "{NETWORK_REDIRECT}the request for {} (HTTP {status}) to {}; a company firewall or proxy may be blocking {hands}. Ask your network administrator to allow {hands}, cdn.hands.build and *.r2.cloudflarestorage.com, then run the same install command again.",
         shown_url(requested),
         shown_url(target),
     ))
@@ -598,7 +598,7 @@ mod shown_url_tests {
         assert!(is_network_redirect(&error));
         assert_eq!(
             error.to_string(),
-            "The network redirected the request for https://hands.build/public/v2/apps/raft-computer-cli/updates/check?platform=win32 (HTTP 302) to http://114.114.114.114:9421/proxycontrolwarn/httpwarning_3318.html?ori_url=eA==&uid=0; a company firewall or proxy may be blocking hands.build. Ask your network administrator to allow hands.build and *.r2.cloudflarestorage.com, then run the same install command again."
+            "The network redirected the request for https://hands.build/public/v2/apps/raft-computer-cli/updates/check?platform=win32 (HTTP 302) to http://114.114.114.114:9421/proxycontrolwarn/httpwarning_3318.html?ori_url=eA==&uid=0; a company firewall or proxy may be blocking hands.build. Ask your network administrator to allow hands.build, cdn.hands.build and *.r2.cloudflarestorage.com, then run the same install command again."
         );
         assert!(!is_network_redirect(&invalid(
             "release source returned HTTP 404"
