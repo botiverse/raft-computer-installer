@@ -1595,7 +1595,7 @@ class InstallerContract(unittest.TestCase):
         target = self.server.interception_url(requested_path)
         self.assertIn(f"he network redirected the request for {requested} (HTTP 302) to {target}; "
             "a company firewall or proxy may be blocking 127.0.0.1. "
-            "Ask your network administrator to allow 127.0.0.1 and *.r2.cloudflarestorage.com, then run the same", text)
+            "Ask your network administrator to allow 127.0.0.1, cdn.hands.build and *.r2.cloudflarestorage.com, then run the same", text)
 
     def requested(self, prefix):
         return next(p for p in self.server.requests if p.startswith(prefix))

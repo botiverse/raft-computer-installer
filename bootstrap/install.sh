@@ -133,7 +133,7 @@ else
   hands_host=$(host_of "$base")
   redirect_host=$(host_of "$release_url")
   if [ "$redirect_host" != "$hands_host" ]; then
-    err "the network redirected the request for $channel_url (HTTP $status) to $release_url; a company firewall or proxy may be blocking $hands_host. Ask your network administrator to allow $hands_host and *.r2.cloudflarestorage.com, then run the same command again"
+    err "the network redirected the request for $channel_url (HTTP $status) to $release_url; a company firewall or proxy may be blocking $hands_host. Ask your network administrator to allow $hands_host, cdn.hands.build and *.r2.cloudflarestorage.com, then run the same command again"
   fi
   redirect="HTTP $status to $release_url"
   case "$release_url" in *\?*|*\#*) err "installation release redirect must not contain a query or fragment ($redirect)" ;; esac
