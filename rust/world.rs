@@ -189,7 +189,7 @@ pub async fn read(cfg: &Config) -> Result<World> {
                 });
             }
             match computer::self_report(&cfg.binary, cfg).await {
-                Ok(evidence) if evidence.version == stable => {
+                Ok(evidence) if version::reports(&stable, &evidence.version) => {
                     Ok(World::Managed { version: stable })
                 }
                 Err(error) if error.is_uncertain() => Err(error),

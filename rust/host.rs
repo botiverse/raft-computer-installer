@@ -784,7 +784,7 @@ async fn start(cfg: &Config, slot: Slot) -> Result<()> {
         } else {
             computer::self_report(&cfg.binary, cfg).await?
         };
-        if slot == Slot::Stable && evidence.version != expected {
+        if slot == Slot::Stable && !version::reports(&expected, &evidence.version) {
             return Err(invalid("restored stable did not report its version"));
         }
         Ok(())
@@ -820,16 +820,22 @@ async fn probe(cfg: &Config) -> Result<Evidence> {
             "candidate was not started successfully{suffix}"
         )));
     }
-    if record.running {
-        live_evidence(cfg).await
+    let evidence = if record.running {
+        live_evidence(cfg).await?
     } else {
         if !installed_product_processes(cfg)?.is_empty() {
             return Err(Error::Uncertain(
                 "unexpected service on a stopped installation".into(),
             ));
         }
-        computer::self_report(&cfg.binary, cfg).await
-    }
+        computer::self_report(&cfg.binary, cfg).await?
+    };
+    // K compares this with the release name of the slot it started; a
+    // release candidate (`X-rc.N`) reports its plain `X`.
+    Ok(match &record.last_start {
+        Some(start) => version::as_release(evidence, &start.version),
+        None => evidence,
+    })
 }
 
 #[derive(Deserialize)]

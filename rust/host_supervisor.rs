@@ -555,7 +555,11 @@ pub fn refusal_with_code(
             ),
         )));
     }
-    if version::compare(target, &supervisor.min_computer_version)? == Ordering::Less {
+    // Desktop's minimum concerns the program: a release candidate `X-rc.N`
+    // runs the bytes of `X` (it reports `X`), so it meets a minimum of `X`.
+    if version::compare(&version::program(target), &supervisor.min_computer_version)?
+        == Ordering::Less
+    {
         return Ok(held(format!(
             "Raft Desktop keeps Raft Computer running with the service manager, which needs Computer {} or newer; {target} would start beside it. Nothing was changed.",
             supervisor.min_computer_version
@@ -1198,6 +1202,17 @@ mod tests {
                 .unwrap()
                 .contains("1.0.58 or newer")
         );
+        // A release candidate `X-rc.N` runs the bytes of `X`.
+        assert_eq!(refusal(&cfg, &registered, "1.0.58-rc.1").unwrap(), None);
+        for older in ["1.0.57-rc.3", "1.0.58-beta.1", "1.0.58-rc.1.1"] {
+            assert!(
+                refusal(&cfg, &registered, older)
+                    .unwrap()
+                    .unwrap()
+                    .contains("1.0.58 or newer"),
+                "{older}"
+            );
+        }
         let moved = cfg_with_binary("/opt/elsewhere/raft-computer");
         assert!(
             refusal(&moved, &registered, "1.0.60")
