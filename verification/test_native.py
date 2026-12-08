@@ -60,6 +60,11 @@ class InstallerContract(unittest.TestCase):
             ("1.0.0", {}), ("1.1.0", {}), ("1.2.0", {"startFail": True}),
             ("1.3.0", {"reportedVersion": "9.9.9"}), ("1.4.0", {"stopBroken": True}),
             ("1.5.0", {"liveVersion": "9.9.9"}), ("1.6.0-fixture.1", {}),
+            # Release candidates: Hands names them 1.7.0-rc.N, their bytes report 1.7.0.
+            ("1.7.0-rc.1", {"reportedVersion": "1.7.0", "liveVersion": "1.7.0"}),
+            ("1.7.0-rc.2", {"reportedVersion": "1.7.0", "liveVersion": "1.7.0"}),
+            ("1.7.0-rc.3", {"reportedVersion": "1.7.0", "liveVersion": "1.7.0", "startFail": True}),
+            ("1.7.0", {}),
         ):
             cls.server.publish(version, **behavior)
 
@@ -820,6 +825,37 @@ class InstallerContract(unittest.TestCase):
         failed = machine.json(["upgrade", "--version", "1.3.0"], expected=1)
         self.assertEqual(failed["receipt"]["outcome"], "failed")
         self.assertEqual(machine.live(), healthy, "candidate precheck must not restart the old service")
+
+    def test_release_candidates_are_identified_by_release_name_across_upgrade_and_rollback(self):
+        machine = self.machine()
+        machine.json(["install", "--version", "1.7.0-rc.1"])
+        machine.login_start()
+        self.assertEqual(machine.self_version(), "1.7.0")
+        # rc.1 -> rc.2 is an upgrade; the running service reports 1.7.0 and
+        # reads back as rc.2.
+        upgraded = machine.json(["upgrade", "--version", "1.7.0-rc.2"])
+        self.assertEqual(upgraded["receipt"]["outcome"], "promoted")
+        self.assertEqual(upgraded["receipt"]["targetVersion"], "1.7.0-rc.2")
+        # The stable slot holds rc.2 (Managed under its release name): the
+        # same candidate again is up to date, not a reinstall.
+        same = machine.json(["upgrade", "--version", "1.7.0-rc.2"])
+        self.assertEqual(same["receipt"]["outcome"], "up-to-date")
+        # A failing rc.3 rolls back to the rc.2 slot, whose program reports 1.7.0.
+        healthy = machine.live()
+        failed = machine.json(["upgrade", "--version", "1.7.0-rc.3"], expected=1)
+        self.assertEqual(failed["receipt"]["outcome"], "rolled-back")
+        self.assertEqual(machine.live()["version"], "1.7.0")
+        self.assertNotEqual(machine.live()["generation"], healthy["generation"])
+        again = machine.json(["upgrade", "--version", "1.7.0-rc.2"])
+        self.assertEqual(again["receipt"]["outcome"], "up-to-date")
+        # The stable release of the same version is newer than its candidate;
+        # back to a candidate is then a downgrade.
+        stable = machine.json(["upgrade", "--version", "1.7.0"])
+        self.assertEqual(stable["receipt"]["outcome"], "promoted")
+        self.assertEqual(stable["receipt"]["targetVersion"], "1.7.0")
+        refused = machine.json(["upgrade", "--version", "1.7.0-rc.2"], expected=2)
+        self.assertEqual(refused["code"], "downgrade_not_allowed")
+        self.assertEqual(machine.self_version(), "1.7.0")
 
     def test_replay_is_history_and_status_is_live(self):
         machine = self.machine()
