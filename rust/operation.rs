@@ -844,7 +844,7 @@ async fn finish_up_to_date(cfg: &Config, plan: &mut Plan) -> Result<Reply> {
 fn finish_up_to_date_with(cfg: &Config, plan: &mut Plan, live: Option<String>) -> Result<Reply> {
     if live
         .as_ref()
-        .is_some_and(|version| *version != plan.manifest.version)
+        .is_some_and(|version| !version::reports(&plan.manifest.version, version))
     {
         return Err(Error::Uncertain(
             "running version does not match installed release".into(),
@@ -1001,7 +1001,10 @@ async fn settle_upgrade(
         was_running = Some(!state.initial_processes.is_empty());
         if outcome == Outcome::UpToDate
             && state.running
-            && host::live_evidence(cfg).await?.version != plan.manifest.version
+            && !version::reports(
+                &plan.manifest.version,
+                &host::live_evidence(cfg).await?.version,
+            )
         {
             return Err(Error::Uncertain(
                 "running version does not match installed release".into(),
@@ -1267,7 +1270,7 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
         // same allowance as the candidate's.
         let report = published_report(cfg).await;
         report::add_phase(&mut plan.detail, "verify", started.elapsed());
-        if report?.version != plan.manifest.version {
+        if !version::reports(&plan.manifest.version, &report?.version) {
             return Err(Error::Uncertain(
                 "published program did not report the selected version".into(),
             ));
@@ -1303,7 +1306,7 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
                     .await?
                 }
             };
-            if evidence.version != plan.manifest.version {
+            if !version::reports(&plan.manifest.version, &evidence.version) {
                 return Err(Error::Uncertain(
                     "installed service reports a different version".into(),
                 ));
@@ -3323,6 +3326,45 @@ mod already_installed_tests {
             receipt.detail.get("readback").map(String::as_str),
             Some("service")
         );
+    }
+
+    /// A release candidate is installed under its Hands release name
+    /// (`X-rc.N`) while the program reports `X`. The release name is the
+    /// identity: rc.1 -> rc.2 and a candidate -> its stable release `X` (the
+    /// same bytes) are ordinary upgrades, never "already installed" or held
+    /// as a downgrade. Re-selecting the installed candidate is up to date, and
+    /// its running service reporting `X` reads back as that candidate.
+    #[tokio::test]
+    async fn a_release_candidate_is_identified_by_its_release_name() {
+        let server = Server::start();
+        let (_dir, cfg) = machine("1.62.0-rc.1");
+        let next = plan(&server, Kind::Upgrade, Some("1.62.0-rc.1"), "1.62.0-rc.2");
+        assert!(!already_installed(&cfg, &next).await.unwrap());
+        assert!(
+            version::compare("1.62.0-rc.2", "1.62.0-rc.1")
+                .unwrap()
+                .is_gt()
+        );
+
+        let (_dir, cfg) = machine("1.62.0-rc.2");
+        let stable = plan(&server, Kind::Upgrade, Some("1.62.0-rc.2"), "1.62.0");
+        assert!(!already_installed(&cfg, &stable).await.unwrap());
+        assert!(version::compare("1.62.0", "1.62.0-rc.2").unwrap().is_gt());
+
+        let mut same = plan(&server, Kind::Upgrade, Some("1.62.0-rc.2"), "1.62.0-rc.2");
+        assert!(already_installed(&cfg, &same).await.unwrap());
+        save(&cfg, &same).unwrap();
+        let receipt = finish_up_to_date_with(&cfg, &mut same, Some("1.62.0".into()))
+            .unwrap()
+            .receipt
+            .unwrap();
+        assert_eq!(receipt.outcome, Outcome::UpToDate);
+        assert_eq!(receipt.target_version.as_deref(), Some("1.62.0-rc.2"));
+
+        // Any other self-report is still a mismatch.
+        let mut other = plan(&server, Kind::Upgrade, Some("1.62.0-rc.2"), "1.62.0-rc.2");
+        let error = finish_up_to_date_with(&cfg, &mut other, Some("1.61.0".into())).unwrap_err();
+        assert!(error.is_uncertain(), "{error}");
     }
 
     /// Raft Desktop's registration, with its definition file present.

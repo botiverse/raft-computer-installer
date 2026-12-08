@@ -185,6 +185,16 @@ Routine commands keep their budget from the moment the process has started. A ch
 candidate that reports another version or fails to run with
 `candidate_check_failed`; both changed nothing.
 
+A Computer release candidate is published on Hands as `X-rc.N` but reports
+`X`: its bytes are the ones later published as `X` without a rebuild. That
+exact pairing (same `X`, `N` a positive integer, no build metadata) counts
+as reporting the release, in the candidate check and in every later
+readback (`rust/version.rs` `reports`). Everything else keeps the release
+name as the identity: K's slots, receipts, the sidecar cache,
+"already installed" and the downgrade check. So `X-rc.1` -> `X-rc.2` is an
+ordinary upgrade, and a candidate -> `X` is an upgrade to the same bytes
+(the service restarts once and the installation is then recorded as `X`).
+
 A request refused before it starts an operation of its own (held, declined,
 downgrade, release not resolved) while an earlier installation is still
 unresolved, and before it attempted any recovery itself, fails with

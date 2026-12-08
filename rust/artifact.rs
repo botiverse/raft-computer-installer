@@ -1077,7 +1077,7 @@ fn candidate_check_result(
     expected: &str,
 ) -> Result<()> {
     match report {
-        Ok(evidence) if evidence.version == expected => Ok(()),
+        Ok(evidence) if version::reports(expected, &evidence.version) => Ok(()),
         Ok(evidence) => Err(invalid(format!(
             "{CANDIDATE_CHECK_FAILED}: candidate self-report version mismatch: it reported {} instead of {expected}",
             evidence.version
@@ -2452,6 +2452,20 @@ mod candidate_check_tests {
     #[test]
     fn a_candidate_that_reports_the_selected_version_passes() {
         candidate_check_result(evidence("1.25.3"), "1.25.3").unwrap();
+        // A release candidate `X-rc.N` is the bytes later published as `X`
+        // and reports `X`; only that exact pairing passes.
+        candidate_check_result(evidence("1.62.0"), "1.62.0-rc.2").unwrap();
+        for (reported, release) in [
+            ("1.62.1", "1.62.0-rc.2"),
+            ("1.62.0-rc.2", "1.62.0"),
+            ("1.62.0", "1.62.0-beta.1"),
+        ] {
+            assert_eq!(
+                code(candidate_check_result(evidence(reported), release)),
+                Some(FailureCode::CandidateCheckFailed),
+                "{reported} for {release}"
+            );
+        }
     }
 
     #[test]
