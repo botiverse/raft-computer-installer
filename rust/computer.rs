@@ -844,7 +844,16 @@ mod bounded_run_tests {
 
     pub(crate) fn script(dir: &Path, body: &str) -> std::path::PathBuf {
         let path = dir.join("product");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        // Written by a child: were it this process, a parallel test's fork could
+        // briefly inherit the writable handle, and the script's start would be
+        // refused with ETXTBSY.
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$2\" > \"$1\"", "sh"])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .status()
+            .unwrap();
+        assert!(written.success());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
