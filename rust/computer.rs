@@ -22,6 +22,10 @@ pub struct CommandResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: Option<i32>,
+    /// How the process ended, in std's words without the colon: `exit status
+    /// 1`, `exit code 0xc0000005` (Windows), `signal 9 (SIGKILL)`. The
+    /// Computer's trace redaction reads `signal: 9` as a signature's value.
+    pub ended: String,
     pub pid: u32,
 }
 
@@ -247,6 +251,18 @@ fn command(binary: &Path, args: &[&str], environment: &BTreeMap<OsString, OsStri
     command
 }
 
+const COULD_NOT_START: &str = "product command could not start";
+
+/// The operating system refused to start the program. Its error number tells
+/// an antivirus block (Windows 225) from a policy block (1260) or missing
+/// permission (5). Only the number: the system's own text is localized.
+fn could_not_start(error: &std::io::Error) -> Error {
+    invalid(match error.raw_os_error() {
+        Some(code) => format!("{COULD_NOT_START} (os error {code})"),
+        None => format!("{COULD_NOT_START} ({:?})", error.kind()),
+    })
+}
+
 struct Bounds {
     budget: Duration,
     policy: Policy,
@@ -266,7 +282,7 @@ async fn run_with(
         |detail: &str| invalid(format!("{COMMAND_TIMED_OUT} after {budget} s{detail}"));
     let (mut child, deadline) = match bounds.policy {
         Policy::Routine => {
-            let child = spawn(command).map_err(|_| invalid("product command could not start"))?;
+            let child = spawn(command).map_err(|error| could_not_start(&error))?;
             (child, Instant::now() + bounds.budget)
         }
         Policy::FirstRun => {
@@ -277,7 +293,8 @@ async fn run_with(
             let spawned = tokio::task::spawn_blocking(move || spawn(command));
             match timeout_at(deadline, spawned).await {
                 Ok(Ok(Ok(child))) => (child, deadline),
-                Ok(_) => return Err(invalid("product command could not start")),
+                Ok(Ok(Err(error))) => return Err(could_not_start(&error)),
+                Ok(Err(_)) => return Err(invalid(COULD_NOT_START)),
                 Err(_) => return Err(timeout_error("; its start had not returned")),
             }
         }
@@ -304,6 +321,7 @@ async fn run_with(
                 stdout,
                 stderr,
                 exit_code: status.code(),
+                ended: status.to_string().replace(": ", " "),
                 pid,
             });
         }
@@ -369,7 +387,10 @@ async fn report_version(
     environment.insert("SLOCK_HOME".into(), home.path().as_os_str().to_owned());
     let result = run_bounded(binary, &["--version"], &environment, budget, policy).await?;
     if !result.success {
-        return Err(invalid("product self-report failed"));
+        return Err(invalid(format!(
+            "product self-report failed ({})",
+            result.ended
+        )));
     }
     let output =
         std::str::from_utf8(&result.stdout).map_err(|_| invalid("invalid product self-report"))?;
@@ -823,7 +844,16 @@ mod bounded_run_tests {
 
     pub(crate) fn script(dir: &Path, body: &str) -> std::path::PathBuf {
         let path = dir.join("product");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        // Written by a child: were it this process, a parallel test's fork could
+        // briefly inherit the writable handle, and the script's start would be
+        // refused with ETXTBSY.
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$2\" > \"$1\"", "sh"])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .status()
+            .unwrap();
+        assert!(written.success());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -905,6 +935,54 @@ mod bounded_run_tests {
             error.to_string().ends_with("its start had not returned"),
             "{error}"
         );
+    }
+
+    /// What the system said when the program did not start, or how it ended,
+    /// reaches the candidate check's diagnostic (#proj-raft-computer:#261).
+    #[tokio::test]
+    async fn a_failed_first_run_says_why() {
+        for policy in [Policy::FirstRun, Policy::Routine] {
+            for (refusal, said) in [
+                (std::io::Error::from_raw_os_error(225), "os error 225"),
+                (std::io::ErrorKind::NotFound.into(), "NotFound"),
+            ] {
+                let error = run_with(
+                    Command::new("unused"),
+                    bounds(Duration::from_secs(20), policy),
+                    |_| Err(refusal),
+                )
+                .await
+                .err()
+                .unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    format!("product command could not start ({said})")
+                );
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load().unwrap();
+        for (body, ended) in [
+            ("exit 7", "exit status 7"),
+            ("kill -9 $$", "signal 9 (SIGKILL)"),
+        ] {
+            let product = script(dir.path(), body);
+            let error = crate::artifact::self_check(
+                &product,
+                &cfg,
+                "1.25.3",
+                &crate::report::PhaseLog::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.starts_with(&format!(
+                    "CANDIDATE_CHECK_FAILED: product self-report failed ({ended}"
+                )),
+                "{error}"
+            );
+        }
     }
 
     /// A routine command's start is outside its budget, as before: a slow
