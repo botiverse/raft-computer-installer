@@ -22,8 +22,9 @@ pub struct CommandResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: Option<i32>,
-    /// How the process ended, in std's words: `exit status: 1`,
-    /// `exit code: 0xc0000005` (Windows), `signal: 9 (SIGKILL)`.
+    /// How the process ended, in std's words without the colon: `exit status
+    /// 1`, `exit code 0xc0000005` (Windows), `signal 9 (SIGKILL)`. The
+    /// Computer's trace redaction reads `signal: 9` as a signature's value.
     pub ended: String,
     pub pid: u32,
 }
@@ -320,7 +321,7 @@ async fn run_with(
                 stdout,
                 stderr,
                 exit_code: status.code(),
-                ended: status.to_string(),
+                ended: status.to_string().replace(": ", " "),
                 pid,
             });
         }
@@ -932,22 +933,30 @@ mod bounded_run_tests {
     #[tokio::test]
     async fn a_failed_first_run_says_why() {
         for policy in [Policy::FirstRun, Policy::Routine] {
-            let error = run_with(
-                Command::new("unused"),
-                bounds(Duration::from_secs(20), policy),
-                |_| Err(std::io::Error::from_raw_os_error(225)),
-            )
-            .await
-            .err()
-            .unwrap();
-            assert_eq!(
-                error.to_string(),
-                "product command could not start (os error 225)"
-            );
+            for (refusal, said) in [
+                (std::io::Error::from_raw_os_error(225), "os error 225"),
+                (std::io::ErrorKind::NotFound.into(), "NotFound"),
+            ] {
+                let error = run_with(
+                    Command::new("unused"),
+                    bounds(Duration::from_secs(20), policy),
+                    |_| Err(refusal),
+                )
+                .await
+                .err()
+                .unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    format!("product command could not start ({said})")
+                );
+            }
         }
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::load().unwrap();
-        for (body, ended) in [("exit 7", "exit status: 7"), ("kill -9 $$", "signal: 9")] {
+        for (body, ended) in [
+            ("exit 7", "exit status 7"),
+            ("kill -9 $$", "signal 9 (SIGKILL)"),
+        ] {
             let product = script(dir.path(), body);
             let error = crate::artifact::self_check(
                 &product,
