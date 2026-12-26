@@ -142,10 +142,11 @@ fn of_this_state_home(cfg: &Config, identity: &process::Identity) -> Result<bool
 
 /// This installation's running product: every OS-identified instance of a
 /// product executable, except the waiting caller, another state home's
-/// Computer, and a CLI invocation (`<binary> __cli`, the `raft` command an
-/// agent runs). A CLI is short-lived and not the service: counting it could
-/// fail an upgrade as "product service restarted while stopping" or "product
-/// became active before publication" whenever an agent ran a command.
+/// Computer, and a client invocation (`process::CLIENT_ENTRIES`: an agent's
+/// `raft` command, or Raft Desktop reading the status). A client is
+/// short-lived and not the service: counting it could fail an upgrade as
+/// "product service restarted while stopping" or "product became active
+/// before publication" whenever one ran at that moment.
 pub fn installed_product_processes(cfg: &Config) -> Result<Vec<process::Identity>> {
     let caller = cfg.waiting_caller.as_ref();
     let mut processes = Vec::new();
@@ -154,7 +155,7 @@ pub fn installed_product_processes(cfg: &Config) -> Result<Vec<process::Identity
             if !caller.is_some_and(|c| process::same_instance(c, &identity))
                 && !processes.contains(&identity)
                 && of_this_state_home(cfg, &identity)?
-                && !process::is_cli_invocation(&identity)
+                && !process::is_client_invocation(&identity)
             {
                 processes.push(identity);
             }
@@ -162,6 +163,24 @@ pub fn installed_product_processes(cfg: &Config) -> Result<Vec<process::Identity
     }
     processes.sort_by_key(|p| p.pid);
     Ok(processes)
+}
+
+/// Refuses to go on while the product runs. The error is `what` and the
+/// command each process runs, so a report tells the service from a command
+/// somebody ran at that moment.
+pub fn require_no_product(cfg: &Config, what: &str) -> Result<()> {
+    let processes = installed_product_processes(cfg)?;
+    if processes.is_empty() {
+        return Ok(());
+    }
+    let mut commands: Vec<_> = processes.iter().map(process::command_word).collect();
+    commands.sort();
+    commands.dedup();
+    commands.truncate(3);
+    Err(Error::Uncertain(format!(
+        "{what} (running: {})",
+        commands.join(", ")
+    )))
 }
 
 /// How far up the process tree to look for this installation's Computer.
@@ -387,11 +406,7 @@ pub async fn stop_product(
     let processes = installed_product_processes(cfg)?;
     let remaining = process::wait_gone(&processes, Duration::from_secs(3)).await?;
     let forced = process::terminate(&remaining).await?;
-    if !installed_product_processes(cfg)?.is_empty() {
-        return Err(Error::Uncertain(
-            "product service restarted while stopping".into(),
-        ));
-    }
+    require_no_product(cfg, "product service restarted while stopping")?;
     Ok(forced)
 }
 
@@ -750,11 +765,7 @@ async fn start(cfg: &Config, slot: Slot) -> Result<()> {
     let attempt = async {
         // A newly appeared process must be settled before replacing bytes. A
         // stopped installation does not authorize stopping a user-started one.
-        if !installed_product_processes(cfg)?.is_empty() {
-            return Err(Error::Uncertain(
-                "product became active before publication".into(),
-            ));
-        }
+        require_no_product(cfg, "product became active before publication")?;
         publish(cfg, slot)?;
         let evidence = if record.running {
             match start_product_attempt(
@@ -823,11 +834,7 @@ async fn probe(cfg: &Config) -> Result<Evidence> {
     let evidence = if record.running {
         live_evidence(cfg).await?
     } else {
-        if !installed_product_processes(cfg)?.is_empty() {
-            return Err(Error::Uncertain(
-                "unexpected service on a stopped installation".into(),
-            ));
-        }
+        require_no_product(cfg, "unexpected service on a stopped installation")?;
         computer::self_report(&cfg.binary, cfg).await?
     };
     // K compares this with the release name of the slot it started; a
@@ -884,10 +891,8 @@ async fn dispatch(cfg: &Config, request: Request) -> Result<Value> {
                     .await?,
                 );
                 save(cfg, &record)?;
-            } else if !installed_product_processes(cfg)?.is_empty() {
-                return Err(Error::Uncertain(
-                    "unexpected service on a stopped installation".into(),
-                ));
+            } else {
+                require_no_product(cfg, "unexpected service on a stopped installation")?;
             }
         }
         "start" => {
@@ -1125,26 +1130,37 @@ mod legacy_layout_tests {
         })
     }
 
-    // #proj-raft-computer:#49: an agent's `raft` command runs the installed
-    // binary as `<binary> __cli`; it is not the service to stop or wait for.
+    // An agent's `raft` command runs the installed binary as `<binary> __cli`
+    // (#proj-raft-computer:#49), and Raft Desktop runs `<binary> status` every
+    // few seconds during an upgrade (#proj-raft-computer:#261). Neither is the
+    // service to stop or wait for.
     #[test]
-    fn a_cli_invocation_of_the_binary_is_not_the_running_product() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = config(root.path());
-        let scripts = root.path().join("scripts");
-        fs::create_dir_all(&scripts).unwrap();
-        let service = spawn_with_first_argument(&cfg, &scripts, "service");
-        let cli = spawn_with_first_argument(&cfg, &scripts, process::CLI_ENTRY);
-        assert!(found(&cfg, service.0.id()), "the service is the product");
-        let identity = process::observe(cli.0.id()).unwrap().expect("cli observed");
-        assert!(process::is_cli_invocation(&identity));
-        assert!(
-            !installed_product_processes(&cfg)
+    fn a_client_invocation_of_the_binary_is_not_the_running_product() {
+        for entry in ["__cli", "status"] {
+            let root = tempfile::tempdir().unwrap();
+            let cfg = config(root.path());
+            let scripts = root.path().join("scripts");
+            fs::create_dir_all(&scripts).unwrap();
+            let client = spawn_with_first_argument(&cfg, &scripts, entry);
+            let service = spawn_with_first_argument(&cfg, &scripts, "__service");
+            assert!(found(&cfg, service.0.id()), "the service is the product");
+            let identity = process::observe(client.0.id())
                 .unwrap()
-                .iter()
-                .any(|p| p.pid == cli.0.id()),
-            "a CLI invocation must not count as a running product",
-        );
+                .expect("client observed");
+            assert!(process::is_client_invocation(&identity));
+            assert_eq!(
+                require_no_product(&cfg, "product became active before publication")
+                    .unwrap_err()
+                    .to_string(),
+                Error::Uncertain(
+                    "product became active before publication (running: __service)".into()
+                )
+                .to_string(),
+            );
+            drop(service);
+            require_no_product(&cfg, "product became active before publication")
+                .expect("only a client is left");
+        }
     }
 
     #[test]

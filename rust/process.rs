@@ -105,17 +105,47 @@ pub fn environment(identity: &Identity) -> Result<Option<Vec<(OsString, OsString
     Ok(Some(environment))
 }
 
-/// The first argument with which the product binary runs as a command-line
-/// client: the `raft` command agents run is `<binary> __cli ...`. Such a
-/// process is short-lived and is not the service, so it is never counted,
-/// stopped or waited for as a running product.
-pub const CLI_ENTRY: &str = "__cli";
+/// The first arguments with which the product binary runs as a short-lived
+/// client: the `raft` command agents run (`<binary> __cli ...`), and the
+/// reads Raft Desktop makes, `status --json` (every few seconds during an
+/// upgrade) and `--version`. Such a process is not the service, so it is
+/// never counted, stopped or waited for as a running product.
+pub const CLIENT_ENTRIES: [&str; 3] = ["__cli", "status", "--version"];
 
-/// `argv` runs the CLI entry: `__cli` is the first argument after the
-/// executable. Only the exact argument counts, not a prefix or a later one.
-pub fn is_cli_entry<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> bool {
-    argv.get(1)
-        .is_some_and(|argument| argument.as_ref() == CLI_ENTRY)
+/// `argv` runs a client entry: it is the first argument after the executable.
+/// Only the exact argument counts, not a prefix or a later one.
+pub fn is_client_entry<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> bool {
+    argv.get(1).is_some_and(|argument| {
+        CLIENT_ENTRIES
+            .iter()
+            .any(|entry| argument.as_ref() == *entry)
+    })
+}
+
+/// Which command of the product binary this process runs, for a diagnostic:
+/// its first argument when that is a plain command word, never any other
+/// argument (a path or a name can be private).
+pub fn command_word(identity: &Identity) -> String {
+    match native::arguments(identity.pid) {
+        Ok(Some(argv)) => command_word_of(&argv),
+        _ => "arguments unreadable".into(),
+    }
+}
+
+fn command_word_of<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> String {
+    let Some(argument) = argv.get(1) else {
+        return "no command".into();
+    };
+    argument
+        .as_ref()
+        .to_str()
+        .filter(|word| {
+            (1..=32).contains(&word.len())
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'_')
+        })
+        .map_or_else(|| "another command".into(), str::to_owned)
 }
 
 /// `later` was created strictly after `earlier`; `None` when their creation
@@ -176,15 +206,15 @@ pub(crate) fn test_creation(instant: u64) -> String {
     }
 }
 
-/// The observed instance runs the product binary's CLI entry. Arguments that
-/// cannot be read (access denied, exited, any OS error) leave it a product
-/// process, as it was before this check existed.
-pub fn is_cli_invocation(identity: &Identity) -> bool {
+/// The observed instance runs one of the product binary's client entries.
+/// Arguments that cannot be read (access denied, exited, any OS error) leave
+/// it a product process, as it was before this check existed.
+pub fn is_client_invocation(identity: &Identity) -> bool {
     let Ok(Some(argv)) = native::arguments(identity.pid) else {
         return false;
     };
     // The PID may have been reused while reading; only the observed instance counts.
-    is_cli_entry(&argv)
+    is_client_entry(&argv)
         && matches!(observe(identity.pid), Ok(Some(current)) if current == *identity)
 }
 
@@ -1647,23 +1677,53 @@ mod environment_tests {
 }
 
 #[cfg(test)]
-mod cli_entry_tests {
+mod client_entry_tests {
     use super::*;
     use std::process::{Child, Command};
 
     #[test]
-    fn only_cli_as_the_first_argument_is_the_cli_entry() {
-        assert!(is_cli_entry(&["/x/raft-computer", "__cli"]));
-        assert!(is_cli_entry(&["raft-computer", "__cli", "agent", "list"]));
-        assert!(!is_cli_entry(&["/x/raft-computer"]));
-        assert!(!is_cli_entry::<&str>(&[]));
-        assert!(!is_cli_entry(&["/x/raft-computer", "serve"]));
-        assert!(!is_cli_entry(&["/x/raft-computer", "start", "__cli"]));
-        assert!(!is_cli_entry(&["/x/raft-computer", "__cli2"]));
-        assert!(!is_cli_entry(&["/x/raft-computer", "__CLI"]));
-        assert!(!is_cli_entry(&["/x/raft-computer", " __cli"]));
+    fn only_a_client_entry_as_the_first_argument_counts() {
+        assert!(is_client_entry(&["/x/raft-computer", "status", "--json"]));
+        assert!(is_client_entry(&["/x/raft-computer", "--version"]));
+        assert!(!is_client_entry(&["/x/raft-computer", "start", "status"]));
+        for service in ["__service", "__run", "start", "stop", "restart", "doctor"] {
+            assert!(!is_client_entry(&["/x/raft-computer", service]));
+        }
+        assert!(is_client_entry(&["/x/raft-computer", "__cli"]));
+        assert!(is_client_entry(&[
+            "raft-computer",
+            "__cli",
+            "agent",
+            "list"
+        ]));
+        assert!(!is_client_entry(&["/x/raft-computer"]));
+        assert!(!is_client_entry::<&str>(&[]));
+        assert!(!is_client_entry(&["/x/raft-computer", "serve"]));
+        assert!(!is_client_entry(&["/x/raft-computer", "start", "__cli"]));
+        assert!(!is_client_entry(&["/x/raft-computer", "__cli2"]));
+        assert!(!is_client_entry(&["/x/raft-computer", "__CLI"]));
+        assert!(!is_client_entry(&["/x/raft-computer", " __cli"]));
         // argv[0] is the executable, never the entry.
-        assert!(!is_cli_entry(&["__cli", "serve"]));
+        assert!(!is_client_entry(&["__cli", "serve"]));
+    }
+
+    #[test]
+    fn a_diagnostic_names_only_a_plain_command_word() {
+        assert_eq!(
+            command_word_of(&["/x/raft-computer", "start", "/me"]),
+            "start"
+        );
+        assert_eq!(
+            command_word_of(&["/x/raft-computer", "__service"]),
+            "__service"
+        );
+        assert_eq!(command_word_of(&["/x/raft-computer"]), "no command");
+        for private in ["C:\\Users\\me", "/home/me", "Me", "a b", ""] {
+            assert_eq!(
+                command_word_of(&["/x/raft-computer", private]),
+                "another command"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1671,10 +1731,12 @@ mod cli_entry_tests {
     fn linux_cmdline_splits_on_nul() {
         let argv = parse_cmdline(b"/x/raft-computer\0__cli\0agent\0\0list\0");
         assert_eq!(argv, ["/x/raft-computer", "__cli", "agent", "", "list"]);
-        assert!(is_cli_entry(&argv));
+        assert!(is_client_entry(&argv));
         assert!(parse_cmdline(b"").is_empty());
         // A process that rewrote its title into one space-joined string.
-        assert!(!is_cli_entry(&parse_cmdline(b"raft-computer __cli agent")));
+        assert!(!is_client_entry(&parse_cmdline(
+            b"raft-computer __cli agent"
+        )));
     }
 
     #[test]
@@ -1688,7 +1750,7 @@ mod cli_entry_tests {
             &entries[..argc],
             [&b"raft-computer"[..], b"__cli", b"status"]
         );
-        assert!(is_cli_entry(
+        assert!(is_client_entry(
             &entries[..argc]
                 .iter()
                 .map(|a| String::from_utf8_lossy(a).into_owned())
@@ -1744,8 +1806,8 @@ mod cli_entry_tests {
         assert_eq!(split(r#"a"b c"d x"#), ["ab cd", "x"]);
         assert_eq!(split("a.exe"), ["a.exe"]);
         assert_eq!(split("a.exe \t "), ["a.exe"]);
-        assert!(is_cli_entry(&split("raft-computer.exe\t__cli")));
-        assert!(!is_cli_entry(&split("raft-computer.exe serve __cli")));
+        assert!(is_client_entry(&split("raft-computer.exe\t__cli")));
+        assert!(!is_client_entry(&split("raft-computer.exe serve __cli")));
     }
 
     struct OwnedChild(Child);
@@ -1756,7 +1818,7 @@ mod cli_entry_tests {
         }
     }
 
-    const FIXTURE: &str = "process::cli_entry_tests::cli_fixture_child";
+    const FIXTURE: &str = "process::client_entry_tests::cli_fixture_child";
 
     /// Not a test: the child the next test reads. Sleeps only when asked.
     #[test]
@@ -1787,7 +1849,7 @@ mod cli_entry_tests {
                     .unwrap()
                     .is_some_and(|argv| argv.len() > 1)
             {
-                return is_cli_invocation(&identity);
+                return is_client_invocation(&identity);
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1801,10 +1863,13 @@ mod cli_entry_tests {
     // (/proc cmdline, KERN_PROCARGS2, or the Windows command line).
     #[test]
     fn a_live_process_is_classified_by_its_first_argument() {
-        let cli = spawn(&[CLI_ENTRY, "--exact", FIXTURE, "--ignored"]);
-        let other = spawn(&["--exact", FIXTURE, "--ignored", CLI_ENTRY]);
-        assert!(classified(&cli), "`<binary> __cli ...` is a CLI invocation");
-        assert!(!classified(&other), "a later __cli is not the entry");
+        // Not `--version`: libtest would take it as its own option.
+        for entry in ["__cli", "status"] {
+            let client = spawn(&[entry, "--exact", FIXTURE, "--ignored"]);
+            let other = spawn(&["--exact", FIXTURE, "--ignored", entry]);
+            assert!(classified(&client), "`<binary> {entry} ...` is a client");
+            assert!(!classified(&other), "a later {entry} is not the entry");
+        }
     }
 }
 

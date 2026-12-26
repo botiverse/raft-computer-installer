@@ -130,8 +130,11 @@ that home restarts it). Where the environment cannot be read (Windows, access
 denied) the process counts as this home's, as before.
 
 A process of the binary whose first argument is `__cli` (the `raft` command an
-agent runs) is a short-lived client, not the service: it is never counted as a
-running product, stopped or waited for. Its arguments are read from
+agent runs), `status` or `--version` (Raft Desktop repeats `status` every few
+seconds during an upgrade) is a short-lived client, not the service: it is
+never counted as a running product, stopped or waited for. When the product is
+found running where it must not be, the error names the command each process
+runs (its first argument only). Arguments are read from
 `/proc/<pid>/cmdline`, `KERN_PROCARGS2` (macOS) or the process command line
 (Windows); a process whose arguments cannot be read counts as the product.
 
