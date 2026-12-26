@@ -142,10 +142,11 @@ fn of_this_state_home(cfg: &Config, identity: &process::Identity) -> Result<bool
 
 /// This installation's running product: every OS-identified instance of a
 /// product executable, except the waiting caller, another state home's
-/// Computer, and a CLI invocation (`<binary> __cli`, the `raft` command an
-/// agent runs). A CLI is short-lived and not the service: counting it could
-/// fail an upgrade as "product service restarted while stopping" or "product
-/// became active before publication" whenever an agent ran a command.
+/// Computer, and a client invocation (`process::CLIENT_ENTRIES`: an agent's
+/// `raft` command, or Raft Desktop reading the status). A client is
+/// short-lived and not the service: counting it could fail an upgrade as
+/// "product service restarted while stopping" or "product became active
+/// before publication" whenever one ran at that moment.
 pub fn installed_product_processes(cfg: &Config) -> Result<Vec<process::Identity>> {
     let caller = cfg.waiting_caller.as_ref();
     let mut processes = Vec::new();
@@ -154,7 +155,9 @@ pub fn installed_product_processes(cfg: &Config) -> Result<Vec<process::Identity
             if !caller.is_some_and(|c| process::same_instance(c, &identity))
                 && !processes.contains(&identity)
                 && of_this_state_home(cfg, &identity)?
-                && !process::is_cli_invocation(&identity)
+                && !process::is_client_invocation(&identity)
+                // Last: a client that exited meanwhile could not be recognised.
+                && !process::is_gone(&identity)
             {
                 processes.push(identity);
             }
@@ -162,6 +165,24 @@ pub fn installed_product_processes(cfg: &Config) -> Result<Vec<process::Identity
     }
     processes.sort_by_key(|p| p.pid);
     Ok(processes)
+}
+
+/// Refuses to go on while the product runs. The error is `what` and the
+/// command each process runs, so a report tells the service from a command
+/// somebody ran at that moment.
+pub fn require_no_product(cfg: &Config, what: &str) -> Result<()> {
+    let processes = installed_product_processes(cfg)?;
+    if processes.is_empty() {
+        return Ok(());
+    }
+    let mut commands: Vec<_> = processes.iter().map(process::command_word).collect();
+    commands.sort();
+    commands.dedup();
+    commands.truncate(3);
+    Err(Error::Uncertain(format!(
+        "{what} (running: {})",
+        commands.join(", ")
+    )))
 }
 
 /// How far up the process tree to look for this installation's Computer.
@@ -384,14 +405,32 @@ pub async fn stop_product(
             let _ = computer::lifecycle(cfg, "stop").await?;
         }
     }
-    let processes = installed_product_processes(cfg)?;
-    let remaining = process::wait_gone(&processes, Duration::from_secs(3)).await?;
-    let forced = process::terminate(&remaining).await?;
-    if !installed_product_processes(cfg)?.is_empty() {
-        return Err(Error::Uncertain(
-            "product service restarted while stopping".into(),
-        ));
+    settle_stopped(cfg, Duration::from_secs(3)).await
+}
+
+/// Passes over the product's processes after its stop command. One pass takes
+/// up to 23 s (`grace`, then `process::terminate`), so with the 45 s of the
+/// plain stop command two fit in the 120 s runner.rs allows for an action. A
+/// service manager may use most of those 120 s itself (systemd's usual stop
+/// limit is 90 s); a second pass can then run out of time, which ends as
+/// uncertain, as a process still there did before.
+const STOP_PASSES: usize = 2;
+
+/// Waits for the product's processes and ends those that stay. A process that
+/// appears during a pass, such as a command somebody ran, is taken by the next
+/// one: stopping may end every product process. One that keeps coming back is
+/// an error that names it.
+async fn settle_stopped(cfg: &Config, grace: Duration) -> Result<Vec<u32>> {
+    let mut forced = Vec::new();
+    for _ in 0..STOP_PASSES {
+        let processes = installed_product_processes(cfg)?;
+        if processes.is_empty() {
+            return Ok(forced);
+        }
+        let remaining = process::wait_gone(&processes, grace).await?;
+        forced.extend(process::terminate(&remaining).await?);
     }
+    require_no_product(cfg, "product service restarted while stopping")?;
     Ok(forced)
 }
 
@@ -750,11 +789,7 @@ async fn start(cfg: &Config, slot: Slot) -> Result<()> {
     let attempt = async {
         // A newly appeared process must be settled before replacing bytes. A
         // stopped installation does not authorize stopping a user-started one.
-        if !installed_product_processes(cfg)?.is_empty() {
-            return Err(Error::Uncertain(
-                "product became active before publication".into(),
-            ));
-        }
+        require_no_product(cfg, "product became active before publication")?;
         publish(cfg, slot)?;
         let evidence = if record.running {
             match start_product_attempt(
@@ -823,11 +858,7 @@ async fn probe(cfg: &Config) -> Result<Evidence> {
     let evidence = if record.running {
         live_evidence(cfg).await?
     } else {
-        if !installed_product_processes(cfg)?.is_empty() {
-            return Err(Error::Uncertain(
-                "unexpected service on a stopped installation".into(),
-            ));
-        }
+        require_no_product(cfg, "unexpected service on a stopped installation")?;
         computer::self_report(&cfg.binary, cfg).await?
     };
     // K compares this with the release name of the slot it started; a
@@ -884,10 +915,8 @@ async fn dispatch(cfg: &Config, request: Request) -> Result<Value> {
                     .await?,
                 );
                 save(cfg, &record)?;
-            } else if !installed_product_processes(cfg)?.is_empty() {
-                return Err(Error::Uncertain(
-                    "unexpected service on a stopped installation".into(),
-                ));
+            } else {
+                require_no_product(cfg, "unexpected service on a stopped installation")?;
             }
         }
         "start" => {
@@ -965,6 +994,11 @@ mod legacy_layout_tests {
         }
     }
 
+    /// Arguments that keep a copy of /bin/sh running. Not a copy of /bin/sleep:
+    /// where that is one multi-call program (Ubuntu's coreutils), a renamed copy
+    /// exits at once. The `:` keeps sh from replacing itself with sleep.
+    const SLEEP: [&str; 2] = ["-c", "sleep 30; :"];
+
     // A legacy two-layer install keeps a launcher at the binary path that execs
     // into K's stable slot, so the live product runs from the slot artifact.
     #[test]
@@ -974,13 +1008,13 @@ mod legacy_layout_tests {
         let slot_artifact = FileStore::new(&cfg.k_state).artifact(Slot::Stable);
         fs::create_dir_all(slot_artifact.parent().unwrap()).unwrap();
         fs::create_dir_all(&cfg.install_dir).unwrap();
-        fs::copy("/bin/sleep", &slot_artifact).unwrap();
+        fs::copy("/bin/sh", &slot_artifact).unwrap();
         fs::write(&cfg.binary, b"#!/bin/sh\nexit 0\n").unwrap();
         // A parallel test's fork can briefly inherit the writable handle from
         // the copy above, so exec may see ETXTBSY until that child execs too.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let child = Killed(loop {
-            match Command::new(&slot_artifact).arg("30").spawn() {
+            match Command::new(&slot_artifact).args(SLEEP).spawn() {
                 Ok(child) => break child,
                 Err(error)
                     if error.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -1017,13 +1051,13 @@ mod legacy_layout_tests {
     fn spawn_binary_copy(cfg: &Config, home: Option<&std::path::Path>) -> Killed {
         if !cfg.binary.exists() {
             fs::create_dir_all(&cfg.install_dir).unwrap();
-            fs::copy("/bin/sleep", &cfg.binary).unwrap();
+            fs::copy("/bin/sh", &cfg.binary).unwrap();
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         Killed(loop {
             let mut command = Command::new(&cfg.binary);
             command
-                .arg("30")
+                .args(SLEEP)
                 .env_remove("RAFT_HOME")
                 .env_remove("SLOCK_HOME");
             command.env("HOME", &cfg.user_home);
@@ -1105,6 +1139,11 @@ mod legacy_layout_tests {
             fs::copy("/bin/sh", &cfg.binary).unwrap();
         }
         fs::write(directory.join(argument), "sleep 30\n:\n").unwrap();
+        spawn_script(cfg, directory, argument)
+    }
+
+    /// Runs the script `argument` in `directory` with the installed binary.
+    fn spawn_script(cfg: &Config, directory: &std::path::Path, argument: &str) -> Killed {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         Killed(loop {
             let mut command = Command::new(&cfg.binary);
@@ -1125,26 +1164,107 @@ mod legacy_layout_tests {
         })
     }
 
-    // #proj-raft-computer:#49: an agent's `raft` command runs the installed
-    // binary as `<binary> __cli`; it is not the service to stop or wait for.
+    // An agent's `raft` command runs the installed binary as `<binary> __cli`
+    // (#proj-raft-computer:#49), and Raft Desktop runs `<binary> status` every
+    // few seconds during an upgrade (#proj-raft-computer:#261). Neither is the
+    // service to stop or wait for.
     #[test]
-    fn a_cli_invocation_of_the_binary_is_not_the_running_product() {
+    fn a_client_invocation_of_the_binary_is_not_the_running_product() {
+        for entry in ["__cli", "status"] {
+            let root = tempfile::tempdir().unwrap();
+            let cfg = config(root.path());
+            let scripts = root.path().join("scripts");
+            fs::create_dir_all(&scripts).unwrap();
+            let client = spawn_with_first_argument(&cfg, &scripts, entry);
+            let service = spawn_with_first_argument(&cfg, &scripts, "__service");
+            assert!(found(&cfg, service.0.id()), "the service is the product");
+            let identity = process::observe(client.0.id())
+                .unwrap()
+                .expect("client observed");
+            assert!(process::is_client_invocation(&identity));
+            assert_eq!(
+                require_no_product(&cfg, "product became active before publication")
+                    .unwrap_err()
+                    .to_string(),
+                Error::Uncertain(
+                    "product became active before publication (running: __service)".into()
+                )
+                .to_string(),
+            );
+            drop(service);
+            require_no_product(&cfg, "product became active before publication")
+                .expect("only a client is left");
+        }
+    }
+
+    /// `first` starts the binary's `second` when it is told to stop, and ends
+    /// by itself after 20 s, so a failed test leaves nothing running.
+    fn respawning(scripts: &std::path::Path, cfg: &Config, first: &str, second: &str) {
+        fs::write(
+            scripts.join(first),
+            format!(
+                "trap '\"{}\" {second} & exit 0' TERM\n: > {first}.ready\ni=0\nwhile [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n",
+                cfg.binary.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    /// The script has set its trap.
+    fn wait_for(ready: &std::path::Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline, "script not ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // #proj-raft-computer:#261: one late process failed the whole upgrade as
+    // "product service restarted while stopping".
+    #[tokio::test]
+    async fn a_process_that_appears_while_stopping_is_stopped_too() {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(root.path());
         let scripts = root.path().join("scripts");
         fs::create_dir_all(&scripts).unwrap();
-        let service = spawn_with_first_argument(&cfg, &scripts, "service");
-        let cli = spawn_with_first_argument(&cfg, &scripts, process::CLI_ENTRY);
-        assert!(found(&cfg, service.0.id()), "the service is the product");
-        let identity = process::observe(cli.0.id()).unwrap().expect("cli observed");
-        assert!(process::is_cli_invocation(&identity));
+        // Also puts the binary and the script `late` in place.
+        drop(spawn_with_first_argument(&cfg, &scripts, "late"));
+        respawning(&scripts, &cfg, "__service", "late");
+        let service = spawn_script(&cfg, &scripts, "__service");
+        assert!(found(&cfg, service.0.id()));
+        wait_for(&scripts.join("__service.ready"));
+        let forced = settle_stopped(&cfg, Duration::from_millis(100))
+            .await
+            .expect("the late process is stopped too");
+        assert_eq!(forced.len(), 2, "the service, then the late process");
+        assert!(installed_product_processes(&cfg).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_service_that_keeps_coming_back_is_named() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(root.path());
+        let scripts = root.path().join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        drop(spawn_with_first_argument(&cfg, &scripts, "last"));
+        respawning(&scripts, &cfg, "__service", "again");
+        respawning(&scripts, &cfg, "again", "last");
+        let service = spawn_script(&cfg, &scripts, "__service");
+        assert!(found(&cfg, service.0.id()));
+        wait_for(&scripts.join("__service.ready"));
+        let error = settle_stopped(&cfg, Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert!(error.is_uncertain());
         assert!(
-            !installed_product_processes(&cfg)
-                .unwrap()
-                .iter()
-                .any(|p| p.pid == cli.0.id()),
-            "a CLI invocation must not count as a running product",
+            error
+                .to_string()
+                .contains("product service restarted while stopping (running: last)"),
+            "{error}"
         );
+        process::terminate(&installed_product_processes(&cfg).unwrap())
+            .await
+            .unwrap();
     }
 
     #[test]

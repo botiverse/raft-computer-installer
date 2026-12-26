@@ -1216,14 +1216,8 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
             .installer_dir
             .join("quarantine")
             .join(sha256(plan.request.id.as_bytes()));
-        let proof = || -> Result<()> {
-            if !crate::host::installed_product_processes(cfg)?.is_empty() {
-                return Err(Error::Uncertain(
-                    "product is still active before quarantine".into(),
-                ));
-            }
-            Ok(())
-        };
+        let proof =
+            || crate::host::require_no_product(cfg, "product is still active before quarantine");
         proof()?;
         let kept = k_carrier::quarantine::quarantine_state(
             &cfg.k_state,
@@ -1253,11 +1247,7 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
     }
     if plan.phase == Phase::Publishing {
         let _lock = UpgradeLock::acquire(&cfg.k_state)?;
-        if !crate::host::installed_product_processes(cfg)?.is_empty() {
-            return Err(Error::Uncertain(
-                "product became active before publication".into(),
-            ));
-        }
+        crate::host::require_no_product(cfg, "product became active before publication")?;
         host::publish(cfg, Slot::Stable)?;
         if swaps {
             report::add_phase(&mut plan.detail, "swap", swapping.elapsed());
@@ -1313,11 +1303,7 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
             }
             plan.detail.insert("readback".into(), "service".into());
         } else {
-            if !crate::host::installed_product_processes(cfg)?.is_empty() {
-                return Err(Error::Uncertain(
-                    "a stopped installation unexpectedly started".into(),
-                ));
-            }
+            crate::host::require_no_product(cfg, "a stopped installation unexpectedly started")?;
             plan.detail.insert("readback".into(), "candidate".into());
             // A repair's stop disables a launchd agent or a logon task (a
             // systemd unit is only stopped, never disabled). The Computer was

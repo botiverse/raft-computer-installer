@@ -794,11 +794,10 @@ pub async fn preserve_commands_after_stop(
     id: &str,
 ) -> Result<Option<std::path::PathBuf>> {
     wait_for_repair(cfg).await?;
-    if !crate::host::installed_product_processes(cfg)?.is_empty() {
-        return Err(Error::Uncertain(
-            "product remains active while preserving command records".into(),
-        ));
-    }
+    crate::host::require_no_product(
+        cfg,
+        "product remains active while preserving command records",
+    )?;
     let directory = cfg.installer_dir.join("commands");
     if fs::read_dir(&directory)?.next().is_none() {
         return Ok(None);
