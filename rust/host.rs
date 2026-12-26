@@ -156,6 +156,8 @@ pub fn installed_product_processes(cfg: &Config) -> Result<Vec<process::Identity
                 && !processes.contains(&identity)
                 && of_this_state_home(cfg, &identity)?
                 && !process::is_client_invocation(&identity)
+                // Last: a client that exited meanwhile could not be recognised.
+                && !process::is_gone(&identity)
             {
                 processes.push(identity);
             }
@@ -970,6 +972,11 @@ mod legacy_layout_tests {
         }
     }
 
+    /// Arguments that keep a copy of /bin/sh running. Not a copy of /bin/sleep:
+    /// where that is one multi-call program (Ubuntu's coreutils), a renamed copy
+    /// exits at once. The `:` keeps sh from replacing itself with sleep.
+    const SLEEP: [&str; 2] = ["-c", "sleep 30; :"];
+
     // A legacy two-layer install keeps a launcher at the binary path that execs
     // into K's stable slot, so the live product runs from the slot artifact.
     #[test]
@@ -979,13 +986,13 @@ mod legacy_layout_tests {
         let slot_artifact = FileStore::new(&cfg.k_state).artifact(Slot::Stable);
         fs::create_dir_all(slot_artifact.parent().unwrap()).unwrap();
         fs::create_dir_all(&cfg.install_dir).unwrap();
-        fs::copy("/bin/sleep", &slot_artifact).unwrap();
+        fs::copy("/bin/sh", &slot_artifact).unwrap();
         fs::write(&cfg.binary, b"#!/bin/sh\nexit 0\n").unwrap();
         // A parallel test's fork can briefly inherit the writable handle from
         // the copy above, so exec may see ETXTBSY until that child execs too.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let child = Killed(loop {
-            match Command::new(&slot_artifact).arg("30").spawn() {
+            match Command::new(&slot_artifact).args(SLEEP).spawn() {
                 Ok(child) => break child,
                 Err(error)
                     if error.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -1022,13 +1029,13 @@ mod legacy_layout_tests {
     fn spawn_binary_copy(cfg: &Config, home: Option<&std::path::Path>) -> Killed {
         if !cfg.binary.exists() {
             fs::create_dir_all(&cfg.install_dir).unwrap();
-            fs::copy("/bin/sleep", &cfg.binary).unwrap();
+            fs::copy("/bin/sh", &cfg.binary).unwrap();
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         Killed(loop {
             let mut command = Command::new(&cfg.binary);
             command
-                .arg("30")
+                .args(SLEEP)
                 .env_remove("RAFT_HOME")
                 .env_remove("SLOCK_HOME");
             command.env("HOME", &cfg.user_home);

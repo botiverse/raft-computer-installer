@@ -1,7 +1,7 @@
 //! Process identity comes from the OS executable path and creation identity,
 //! never a name, command-line substring, or an unqualified persisted PID.
 //! Arguments only ever exclude an identified product process: the product
-//! binary's short-lived CLI entry (`__cli`) is not its service.
+//! binary's short-lived clients (`CLIENT_ENTRIES`) are not its service.
 use crate::{Error, Result};
 use k_carrier::error::invalid;
 use serde::{Deserialize, Serialize};
@@ -127,7 +127,8 @@ pub fn is_client_entry<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> bool {
 /// argument (a path or a name can be private).
 pub fn command_word(identity: &Identity) -> String {
     match native::arguments(identity.pid) {
-        Ok(Some(argv)) => command_word_of(&argv),
+        // The PID may have been reused while reading.
+        Ok(Some(argv)) if matches!(matches(identity), Ok(true)) => command_word_of(&argv),
         _ => "arguments unreadable".into(),
     }
 }
@@ -204,6 +205,12 @@ pub(crate) fn test_creation(instant: u64) -> String {
     } else {
         format!("test-boot:{instant}")
     }
+}
+
+/// Proven to have exited since it was observed. An instance that cannot be
+/// observed any more without that proof is not gone.
+pub fn is_gone(identity: &Identity) -> bool {
+    matches!(matches(identity), Ok(false))
 }
 
 /// The observed instance runs one of the product binary's client entries.
@@ -1857,6 +1864,21 @@ mod client_entry_tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    // A client that exits while the inventory runs has no readable arguments
+    // any more; what tells it from an unreadable service is that it is gone.
+    #[test]
+    fn only_an_exited_process_is_gone() {
+        let mut child = spawn(&["status", "--exact", FIXTURE, "--ignored"]);
+        assert!(classified(&child));
+        let identity = observe(child.0.id()).unwrap().expect("child observed");
+        assert!(!is_gone(&identity), "it still runs");
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(is_gone(&identity));
+        assert!(!is_client_invocation(&identity), "nothing left to read");
+        assert_eq!(command_word(&identity), "arguments unreadable");
     }
 
     // Reads a live process's arguments through this platform's API
