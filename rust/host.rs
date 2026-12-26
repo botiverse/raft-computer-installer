@@ -409,8 +409,11 @@ pub async fn stop_product(
 }
 
 /// Passes over the product's processes after its stop command. One pass takes
-/// up to 23 s (`grace`, then `process::terminate`); with the 45 s of the stop
-/// command two of them stay inside the 120 s runner.rs allows for an action.
+/// up to 23 s (`grace`, then `process::terminate`), so with the 45 s of the
+/// plain stop command two fit in the 120 s runner.rs allows for an action. A
+/// service manager may use most of those 120 s itself (systemd's usual stop
+/// limit is 90 s); a second pass can then run out of time, which ends as
+/// uncertain, as a process still there did before.
 const STOP_PASSES: usize = 2;
 
 /// Waits for the product's processes and ends those that stay. A process that
@@ -1200,11 +1203,20 @@ mod legacy_layout_tests {
         fs::write(
             scripts.join(first),
             format!(
-                "trap '\"{}\" {second} & exit 0' TERM\ni=0\nwhile [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n",
+                "trap '\"{}\" {second} & exit 0' TERM\n: > {first}.ready\ni=0\nwhile [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n",
                 cfg.binary.display()
             ),
         )
         .unwrap();
+    }
+
+    /// The script has set its trap.
+    fn wait_for(ready: &std::path::Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline, "script not ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     // #proj-raft-computer:#261: one late process failed the whole upgrade as
@@ -1220,7 +1232,7 @@ mod legacy_layout_tests {
         respawning(&scripts, &cfg, "__service", "late");
         let service = spawn_script(&cfg, &scripts, "__service");
         assert!(found(&cfg, service.0.id()));
-        std::thread::sleep(Duration::from_millis(300)); // the trap is set
+        wait_for(&scripts.join("__service.ready"));
         let forced = settle_stopped(&cfg, Duration::from_millis(100))
             .await
             .expect("the late process is stopped too");
@@ -1239,7 +1251,7 @@ mod legacy_layout_tests {
         respawning(&scripts, &cfg, "again", "last");
         let service = spawn_script(&cfg, &scripts, "__service");
         assert!(found(&cfg, service.0.id()));
-        std::thread::sleep(Duration::from_millis(300)); // the trap is set
+        wait_for(&scripts.join("__service.ready"));
         let error = settle_stopped(&cfg, Duration::from_millis(500))
             .await
             .unwrap_err();
