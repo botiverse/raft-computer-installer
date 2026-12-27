@@ -1725,19 +1725,21 @@ impl Earlier {
     }
 }
 
-/// Reason and line for a consent question nobody answered. The line gives the
-/// whole command: a pasted `irm ... | iex` has no place to add `--yes`.
-fn unanswered_copy() -> (String, String) {
+/// Reason and line for a consent question nobody answered. The line does not
+/// name a whole command: only the user's own has the options they chose, and a
+/// pasted `irm ... | iex` has no place to add `--yes`. It does not say that
+/// nothing changed either: this run may have recovered an earlier installation.
+fn unanswered_copy(target: &str) -> (String, String) {
     let minutes = ANSWER_LIMIT.as_secs() / 60;
-    let command = if cfg!(windows) {
-        "& ([scriptblock]::Create((irm https://cdn.raft.build/computer/install.ps1))) --yes"
+    let setting = if cfg!(windows) {
+        "$env:RAFT_COMPUTER_NON_INTERACTIVE = '1'"
     } else {
-        "curl -fsSL https://cdn.raft.build/computer/install.sh | sh -s -- --yes"
+        "export RAFT_COMPUTER_NON_INTERACTIVE=1"
     };
     (
         format!("Nobody answered the install question within {minutes} minutes."),
         format!(
-            "Nobody answered the install question within {minutes} minutes, so nothing was changed. To install without the question, run: {command}"
+            "Nobody answered the install question within {minutes} minutes, so Raft Computer {target} was not installed. Run the same install command again and answer y. To install without the question, first run: {setting}"
         ),
     )
 }
@@ -2127,7 +2129,7 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
                 "The installation was declined.".to_owned(),
                 "Installation declined.".to_owned(),
             )),
-            Answer::Missing => Some(unanswered_copy()),
+            Answer::Missing => Some(unanswered_copy(&manifest.version)),
         };
         if let Some((reason, line)) = refused {
             return reject(
@@ -2135,9 +2137,11 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
                 request,
                 Some(manifest.version),
                 from,
+                // Final even after a recovery attempt: exit 3 would start the
+                // next worker, which would only ask the same question again.
                 Earlier {
                     unresolved,
-                    recovery_attempted,
+                    recovery_attempted: false,
                 },
                 (FailureCode::InstallationDeclined, reason),
                 &line,

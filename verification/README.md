@@ -33,7 +33,8 @@ rollback, sidecars, forced-stop identity, external-manager ownership, damaged K
 state and repair, failed-repair preservation, proxy/NO_PROXY, bootstrap pinning,
 integrity, cleanup and a PATH without Node. Worker-kill scenarios interrupt a real
 handover and require supervisor recovery to restore the original running/stopped
-mode. Attended consent uses a real Unix PTY or a Windows console.
+mode. Attended consent uses a real Unix PTY. On Windows only the hidden console,
+which must not be asked, is covered; the visible question is checked by hand.
 
 Windows PATH mutation runs only in a disposable GitHub Actions account, saves the
 prior registry value and restores it afterwards. On other Windows hosts that

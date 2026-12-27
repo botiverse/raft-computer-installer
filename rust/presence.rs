@@ -8,9 +8,10 @@ use std::{
     time::Duration,
 };
 
-/// How long the consent question waits. Well inside the supervisor's first
-/// attempt (`supervisor::FIRST_ATTEMPT_BUDGET`), whose end would otherwise kill
-/// the waiting worker and report an interruption instead of a missing answer.
+/// How long the consent question waits. The supervisor gives a worker that may
+/// ask this much time on top of its budget (`supervisor::attempt_budget`): the
+/// deadline would otherwise kill a waiting worker, or one that was just told
+/// yes, and report an interruption.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(300);
 
 /// What came back from the consent question.
@@ -48,10 +49,15 @@ fn enabled(name: &str) -> bool {
 /// console: it opens like any other, but nobody can see or answer a question
 /// there. Their stderr is a pipe, not a console. (`is_terminal` is no use here:
 /// it also accepts the pipes of an MSYS terminal, whose console is hidden too.)
+/// The copy started outside the Computer service's job is the exception: it has
+/// a hidden console of its own while its stderr is still its parent's.
 #[cfg(windows)]
-fn messages_reach_a_console() -> bool {
+fn question_can_be_seen() -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Console::GetConsoleMode;
+    if env::var_os(crate::host_supervisor::BROKE_AWAY_ENV).is_some() {
+        return false;
+    }
     let mut mode = 0;
     // SAFETY: stderr's handle outlives the call and `mode` is a valid out pointer.
     unsafe { GetConsoleMode(std::io::stderr().as_raw_handle(), &mut mode) != 0 }
@@ -93,7 +99,7 @@ impl Interaction {
             return unattended;
         }
         #[cfg(windows)]
-        if !messages_reach_a_console() {
+        if !question_can_be_seen() {
             return unattended;
         }
         #[cfg(unix)]
@@ -200,10 +206,5 @@ mod tests {
             answer_within(silent, Duration::from_millis(50)).unwrap(),
             Answer::Missing
         );
-    }
-
-    #[test]
-    fn the_wait_ends_inside_the_first_attempt() {
-        assert!(ANSWER_LIMIT * 2 < crate::supervisor::FIRST_ATTEMPT_BUDGET);
     }
 }

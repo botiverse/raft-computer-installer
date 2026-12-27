@@ -20,10 +20,10 @@ $code = 1
 function Fail($message) { throw "$message." }
 # Say something before the first network round trip (see install.sh).
 [Console]::Error.WriteLine('Preparing the Raft Computer installation...')
-# PowerShell ISE shows none of the messages below, neither this script's nor the
-# native program's (seen on Windows Server 2025). What the host writes does show.
+# PowerShell ISE does not show what this script writes to the console, and may
+# not show the native program's messages. What the host writes does show.
 if ($Host.Name -eq 'Windows PowerShell ISE Host') {
-  Write-Host 'PowerShell ISE cannot show the progress or the result of the Raft Computer installation. When the prompt is back, run "raft-computer --version" to check. To see the messages, use a normal PowerShell window instead.'
+  Write-Host 'PowerShell ISE may not show the progress or the result of the Raft Computer installation. When the prompt is back, run "raft-computer --version" to check. To see the messages, use a normal PowerShell window instead.'
 }
 function ProxyFor([Uri]$uri) {
   $exclude = if ($env:NO_PROXY) { $env:NO_PROXY } else { $env:no_proxy }
@@ -201,6 +201,11 @@ try {
     $process.WaitForExit()
     return $process.ExitCode
   }
+  # When the host captures the messages of native programs (PowerShell ISE, or
+  # a caller's 2> or 2>&1), each line arrives as an error record. Under 'Stop'
+  # the first progress line would end this script while the program still runs.
+  # From here on the exit code decides; a program that cannot start still throws.
+  $ErrorActionPreference = 'Continue'
   if ($viaHost) { & $cli $command @argv; $code = $LASTEXITCODE } else { $code = StartNative $cli (@($command) + $argv) }
   # Exit 3 means the operation could not be settled in that process: either it
   # stopped part-way (a fresh process resumes it) or it never started changing

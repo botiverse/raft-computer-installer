@@ -278,11 +278,9 @@ impl Copy {
 /// supervisor gives up after its first worker and two recovery workers
 /// (supervisor.rs), and settles the request then; the rest covers what runs
 /// before and between them (systemctl queries, killing a stuck worker).
-pub const COPY_WAIT: Duration = Duration::from_secs(
-    crate::supervisor::FIRST_ATTEMPT_BUDGET.as_secs()
-        + 2 * crate::supervisor::RECOVERY_ATTEMPT_BUDGET.as_secs()
-        + 300,
-);
+pub fn copy_wait(request: &crate::request::Request) -> Duration {
+    crate::supervisor::total_budget(request) + Duration::from_secs(300)
+}
 
 /// The longest escape note carried to the operation (see `Request`).
 pub const ESCAPE_NOTE_LIMIT: usize = 4096;

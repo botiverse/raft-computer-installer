@@ -2060,6 +2060,24 @@ class InstallerContract(unittest.TestCase):
         self.assertIn("cannot be combined with --json", result.stderr)
         self.assertFalse(bad.binary.exists())
 
+    @unittest.skipUnless(WINDOWS, "install.ps1 is the Windows entry script")
+    def test_windows_entry_script_finishes_when_the_session_captures_messages(self):
+        # PowerShell ISE, or 2> around the pasted command: the session turns
+        # each native stderr line into an error record, and the first progress
+        # line must not end the script before the installation is done.
+        extra = {"RAFT_COMPUTER_INSTALLER_RELEASE_BASE": self.server.base + "/installer"}
+        machine = self.machine()
+        log = machine.home / "captured.txt"
+        source = f"(Get-Content -Raw -LiteralPath '{DIST / 'install.ps1'}')"
+        command = (f"& ([scriptblock]::Create({source})) --version 1.0.0 --setup /my-server 2> '{log}'; "
+                   "Write-Output ('CAPTURED-RUN ' + $LASTEXITCODE)")
+        powershell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        result = subprocess.run([powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+            env=machine.env(extra), text=True, capture_output=True, timeout=180)
+        self.assertIn("CAPTURED-RUN 0", result.stdout, result.stdout + result.stderr)
+        self.assertEqual(machine.self_version(), "1.0.0")
+        self.assertEqual((machine.home / "fixture-setup").read_text(), "/my-server")
+
     @unittest.skipUnless(WINDOWS, "a pasted install updating its own session is the Windows entry script's contract")
     def test_pasted_windows_install_puts_raft_computer_on_this_session_path(self):
         # GitHub's Windows job is a disposable account; elsewhere the real
@@ -2403,6 +2421,74 @@ class InstallerContract(unittest.TestCase):
         self.assertNotIn("Next:", output)
         self.assertNotIn("raft-computer login", output)
         self.assertNotIn("raft-computer setup", output)
+
+    def answer_at_a_terminal(self, machine, args, answer, extra=None):
+        # Types `answer` at each question; returns the exit code and the output.
+        import pty
+        environment = machine.env({"CI": "", "RAFT_COMPUTER_NON_INTERACTIVE": "0", **(extra or {})})
+        command = machine.command(args)
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.execve(command[0], command, environment)
+        captured, answered = bytearray(), 0
+        deadline = time.monotonic() + 120
+        try:
+            while time.monotonic() < deadline:
+                if select.select([terminal], [], [], 0.1)[0]:
+                    try:
+                        data = os.read(terminal, 8192)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    captured.extend(data)
+                    if captured.count(b"[y/N] ") > answered:
+                        answered += 1
+                        os.write(terminal, answer)
+            else:
+                os.kill(pid, signal.SIGKILL)
+                self.fail("attended run timed out: " + captured.decode(errors="replace"))
+            _, status = os.waitpid(pid, 0)
+        finally:
+            os.close(terminal)
+        return os.waitstatus_to_exitcode(status), captured.decode(errors="replace")
+
+    @unittest.skipIf(WINDOWS, "the visible question is answered through a Unix PTY")
+    def test_the_answer_at_a_terminal_decides(self):
+        machine = self.machine()
+        code, output = self.answer_at_a_terminal(machine, ["install", "--version", "1.0.0"], b"n\n")
+        self.assertEqual(code, 2, output)
+        self.assertIn("Install 1.0.0 on this machine? [y/N]", output)
+        self.assertIn("Installation declined.", output)
+        self.assertFalse(machine.binary.exists())
+        code, output = self.answer_at_a_terminal(machine, ["install", "--version", "1.0.0"], b"y\n")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(machine.self_version(), "1.0.0")
+
+    @unittest.skipIf(WINDOWS, "the visible question is answered through a Unix PTY")
+    def test_a_declined_question_is_not_asked_again(self):
+        # An earlier installation is unresolved and this request has already
+        # tried to recover it. Other refusals then go on to the next worker
+        # (exit 3), but that one could only repeat the question.
+        machine = self.machine()
+        machine.json(["install", "--version", "1.1.0"])
+        (machine.k / "operation.json").write_text("broken")
+        ident = "declined-retry"
+        operation = machine.state / "operations" / hashlib.sha256(ident.encode()).hexdigest()
+        operation.mkdir(parents=True)
+        (operation / "settlement-failed.json").write_text(json.dumps({
+            "protocolVersion": 1, "id": ident, "command": "upgrade", "version": "1.1.0",
+            "channel": None, "yes": False, "allowDowngrade": False, "presence": "attended",
+            "approvedBy": "terminal operator", "recoveryOnly": False,
+        }))
+        code, output = self.answer_at_a_terminal(machine, ["upgrade", "--version", "1.1.0"], b"n\n",
+            extra={"RAFT_COMPUTER_OPERATION_ID": ident})
+        self.assertEqual(output.count("[y/N]"), 1, output)
+        self.assertEqual(code, 1, output)
+        self.assertIn("Installation declined.", output)
+        receipt = machine.receipt(ident)
+        self.assertEqual(receipt["code"], "earlier_recovery_pending")
+        self.assertEqual(receipt["detail"]["requestCode"], "installation_declined")
 
     @unittest.skipUnless(WINDOWS, "only Windows gives a program a console nobody can see")
     def test_a_hidden_console_is_not_asked_for_consent(self):

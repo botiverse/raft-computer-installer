@@ -69,6 +69,18 @@ class EntryScriptContract(unittest.TestCase):
         self.assertIn("try { $runAsFile = [bool]$PSCommandPath } catch { }", lines)
         self.assertEqual(lines[-2:], [GUARDED_EXIT, "$global:LASTEXITCODE = $code"])
 
+    def test_windows_entry_script_survives_captured_native_messages(self):
+        # PowerShell ISE and a caller's 2> hand each native stderr line to the
+        # script as an error record; under 'Stop' the first one ends it while
+        # the program still runs. test_native.py runs this case on Windows.
+        lines = [line.strip() for _, line in production_lines((ROOT / "bootstrap" / "install.ps1").read_text(encoding="utf-8"))]
+        native = [index for index, line in enumerate(lines) if re.search(r"& \$(cli|installed)\b", line)]
+        self.assertTrue(native)
+        settings = [(index, line) for index, line in enumerate(lines) if line.startswith("$ErrorActionPreference = ") and index < native[0]]
+        self.assertEqual(settings[-1][1], "$ErrorActionPreference = 'Continue'")
+        after = [line for line in lines[native[0]:native[-1]] if "$ErrorActionPreference" in line]
+        self.assertEqual(after, [])
+
     def test_exit_scanner_sees_a_planted_offender(self):
         self.assertEqual(len(unguarded_exits("exit $code\n")), 1)
         self.assertEqual(len(unguarded_exits("  if ($x) { Exit 1 }\n")), 1)

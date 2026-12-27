@@ -134,7 +134,8 @@ async fn await_escaped_copy(
     json: bool,
     copy: Box<crate::systemd::Copy>,
 ) -> Result<u8> {
-    let exited = copy.wait(crate::systemd::COPY_WAIT).await;
+    let limit = crate::systemd::copy_wait(request);
+    let exited = copy.wait(limit).await;
     if let Ok(Some(receipt)) = crate::report::read(cfg, &request.id) {
         let reply = Reply::receipt(receipt);
         if json {
@@ -153,7 +154,7 @@ async fn await_escaped_copy(
             "The upgrade did not finish in time after it moved out of the Raft Computer service.",
             format!(
                 "the copy in its own scope still runs after {} s",
-                crate::systemd::COPY_WAIT.as_secs()
+                limit.as_secs()
             ),
         ),
     };
