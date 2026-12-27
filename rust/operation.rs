@@ -7,7 +7,7 @@ use crate::{
     diagnostic,
     failure::{self, DISK_FULL_REASON},
     host, prefetch,
-    presence::{Interaction, Presence},
+    presence::{ANSWER_LIMIT, Answer, Interaction, Presence},
     report::{self, FailureCode, Outcome, Receipt},
     request::{Reply, Request},
     runner, shell_path,
@@ -1725,6 +1725,23 @@ impl Earlier {
     }
 }
 
+/// Reason and line for a consent question nobody answered. The line gives the
+/// whole command: a pasted `irm ... | iex` has no place to add `--yes`.
+fn unanswered_copy() -> (String, String) {
+    let minutes = ANSWER_LIMIT.as_secs() / 60;
+    let command = if cfg!(windows) {
+        "& ([scriptblock]::Create((irm https://cdn.raft.build/computer/install.ps1))) --yes"
+    } else {
+        "curl -fsSL https://cdn.raft.build/computer/install.sh | sh -s -- --yes"
+    };
+    (
+        format!("Nobody answered the install question within {minutes} minutes."),
+        format!(
+            "Nobody answered the install question within {minutes} minutes, so nothing was changed. To install without the question, run: {command}"
+        ),
+    )
+}
+
 fn reject(
     cfg: &Config,
     request: &Request,
@@ -2104,7 +2121,15 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
         } else {
             format!("Install {} on this machine?", manifest.version)
         };
-        if !interaction.ask(&question)? {
+        let refused = match interaction.ask(&question)? {
+            Answer::Yes => None,
+            Answer::No => Some((
+                "The installation was declined.".to_owned(),
+                "Installation declined.".to_owned(),
+            )),
+            Answer::Missing => Some(unanswered_copy()),
+        };
+        if let Some((reason, line)) = refused {
             return reject(
                 cfg,
                 request,
@@ -2114,11 +2139,8 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
                     unresolved,
                     recovery_attempted,
                 },
-                (
-                    FailureCode::InstallationDeclined,
-                    "The installation was declined.".into(),
-                ),
-                "Installation declined.",
+                (FailureCode::InstallationDeclined, reason),
+                &line,
             );
         }
     }

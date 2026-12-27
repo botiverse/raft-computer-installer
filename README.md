@@ -52,7 +52,7 @@ Debian 12 and newer are all supported).
 | --- | --- |
 | `--version V` | Select an exact Computer version. |
 | `--channel NAME` | Select `main` (default), `alpha`, or a named feature channel. Resolved once through Hands; mutually exclusive with `--version`. |
-| `--yes`, `-y` | Accept the selected version without an attended confirmation. Unattended runs never ask; invocation is consent. |
+| `--yes`, `-y` | Accept the selected version without an attended confirmation. Unattended runs never ask; invocation is consent. A run counts as unattended when there is no terminal, and on Windows also when its messages do not go to a console (PowerShell ISE, a tool that captures output). A question nobody answers within 5 minutes ends the run with nothing changed. |
 | `--allow-downgrade` | Explicitly allow an older target. Otherwise the request is held. |
 | `--json` | Print a structured result instead of the human result line. |
 | `--setup ARGS…` | Entry scripts only (`install.sh`, `install.ps1`; on Windows the pasted `irm … \| iex` puts `raft-computer` on the current session's PATH, so run `raft-computer setup /my-server` as the next line; `$env:RAFT_COMPUTER_SETUP` still works for scripts): after a successful install, run `raft-computer setup ARGS…` with the installed binary. Everything after `--setup` is passed to setup; put install options before it. Not combinable with `--json`. Example: `curl -fsSL …/install.sh \| sh -s -- --setup /my-server`. |

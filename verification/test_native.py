@@ -2404,6 +2404,17 @@ class InstallerContract(unittest.TestCase):
         self.assertNotIn("raft-computer login", output)
         self.assertNotIn("raft-computer setup", output)
 
+    @unittest.skipUnless(WINDOWS, "only Windows gives a program a console nobody can see")
+    def test_a_hidden_console_is_not_asked_for_consent(self):
+        # PowerShell ISE and tools that capture output: the console opens, the
+        # messages go to a pipe. A question there is seen by nobody.
+        machine = self.machine()
+        environment = machine.env({"CI": "", "RAFT_COMPUTER_NON_INTERACTIVE": "0"})
+        child = subprocess.run(machine.command(["install", "--version", "1.0.0"]), env=environment,
+            creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True, text=True, timeout=120)
+        self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+        self.assertEqual(machine.self_version(), "1.0.0")
+
     def test_default_path_update_is_idempotent(self):
         machine = self.machine()
         machine.install_dir = machine.home / ".local/bin"
