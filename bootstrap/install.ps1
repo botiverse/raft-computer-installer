@@ -20,6 +20,11 @@ $code = 1
 function Fail($message) { throw "$message." }
 # Say something before the first network round trip (see install.sh).
 [Console]::Error.WriteLine('Preparing the Raft Computer installation...')
+# PowerShell ISE shows none of the messages below, neither this script's nor the
+# native program's (seen on Windows Server 2025). What the host writes does show.
+if ($Host.Name -eq 'Windows PowerShell ISE Host') {
+  Write-Host 'PowerShell ISE cannot show the progress or the result of the Raft Computer installation. When the prompt is back, run "raft-computer --version" to check. To see the messages, use a normal PowerShell window instead.'
+}
 function ProxyFor([Uri]$uri) {
   $exclude = if ($env:NO_PROXY) { $env:NO_PROXY } else { $env:no_proxy }
   foreach ($entry in ($exclude -split ',')) {
