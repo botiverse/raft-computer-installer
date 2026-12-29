@@ -29,7 +29,16 @@ pub struct Request {
     /// the environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escape_failure: Option<String>,
+    /// How this request's first run ended, when it left no receipt: set by the
+    /// supervisor for the runs after it, so what they report can name it.
+    /// Never saved with an operation's plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_run_error: Option<String>,
 }
+
+/// The longest `Request::first_run_error`: with the text before it, it fits
+/// the 300 characters a Computer relays of a diagnostic.
+pub const FIRST_RUN_ERROR_LIMIT: usize = 160;
 
 impl Request {
     pub fn validate(&self) -> Result<()> {
@@ -60,6 +69,11 @@ impl Request {
                 || note.chars().any(char::is_control))
         {
             return Err(invalid("invalid escape note"));
+        }
+        if let Some(error) = &self.first_run_error
+            && (error.len() > FIRST_RUN_ERROR_LIMIT || error.chars().any(char::is_control))
+        {
+            return Err(invalid("invalid first run error"));
         }
         if let Some(version) = &self.version {
             version::exact(version)?;

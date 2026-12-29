@@ -214,7 +214,8 @@ helper ends without completing its record (it was killed, or the command
 outlived its kill), recovery ends every `start` and `stop` of this
 installation still running, moves the records to `quarantine/commands-*` and
 goes on: an upgrade returns to the version it came from, with "its product
-start or stop command was lost" in `detail.diagnostic`. A product process
+start or stop command was lost" in `detail.diagnostic`. A first run that left
+no receipt is named there too ("first run: ..."), also when recovery gives up. A product process
 whose command cannot be read stops that recovery (`recovery_unresolved`); a
 new request then repairs the installation.
 

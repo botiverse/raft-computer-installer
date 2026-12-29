@@ -590,8 +590,12 @@ pub async fn lifecycle(cfg: &Config, action: &str) -> Result<LifecycleResult> {
             ));
         }
     };
-    let response: LifecycleResponse = serde_json::from_slice(&bytes)
-        .map_err(|_| Error::Uncertain("product lifecycle response is unreadable".into()))?;
+    let response: LifecycleResponse = serde_json::from_slice(&bytes).map_err(|_| {
+        Error::Uncertain(format!(
+            "product lifecycle response is unreadable ({})",
+            status.to_string().replace(": ", " ")
+        ))
+    })?;
     if !status.success() || response.protocol_version != 1 || !response.completed {
         return Err(Error::Uncertain(
             "product lifecycle command has not settled".into(),

@@ -108,6 +108,7 @@ fn unparsed_request(args: &[String]) -> Option<Request> {
         recovery_only: false,
         waiting_caller: None,
         escape_failure: None,
+        first_run_error: None,
     };
     (request.validate().is_ok() && settle::from_web(&request)).then_some(request)
 }
@@ -217,6 +218,7 @@ fn parse(args: &[String]) -> Result<Args> {
         recovery_only: false,
         waiting_caller: None,
         escape_failure: None,
+        first_run_error: None,
     };
     let mut json = false;
     let mut position = 0;
@@ -681,6 +683,7 @@ mod escaped_copy_tests {
             recovery_only: false,
             waiting_caller: None,
             escape_failure: None,
+            first_run_error: None,
         }
     }
 

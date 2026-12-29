@@ -4,7 +4,7 @@ use crate::{
     Error, Result,
     config::Config,
     report::FailureCode,
-    request::{Reply, Request},
+    request::{FIRST_RUN_ERROR_LIMIT, Reply, Request},
 };
 use k_carrier::{
     artifact::sha256,
@@ -66,6 +66,9 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
         FailureCode::RecoveryUnresolved,
         "The installation could not be completed or recovered.",
     );
+    // The first run's own failure. Later runs only see what it left behind,
+    // and without this their error would be the only one reported.
+    let mut first_run_error = None;
     for attempt in 0..3 {
         // Verify every execution, including retries of the retained copy.
         if sha256(&fs::read(&executable)?) != digest {
@@ -73,6 +76,7 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
         }
         let mut next = request.clone();
         next.recovery_only |= attempt != 0;
+        next.first_run_error = first_run_error.clone();
         let mut child = Command::new(&executable)
             .arg("--operation-worker")
             .envs(cfg.environment())
@@ -131,15 +135,23 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
                     }
                     return Ok(reply);
                 } else {
+                    if attempt == 0 && reply.receipt.is_none() {
+                        first_run_error = reply.diagnostic.as_deref().map(bounded);
+                    }
                     last = reply;
                 }
             }
-            _ => {
+            answer => {
                 let _ = child.start_kill();
-                if !matches!(
-                    timeout(Duration::from_secs(5), child.wait()).await,
-                    Ok(Ok(_))
-                ) {
+                let ended = timeout(Duration::from_secs(5), child.wait()).await;
+                if attempt == 0 {
+                    first_run_error = Some(bounded(&match (&answer, &ended) {
+                        (Err(_), _) => format!("ran out of time ({} s)", budget.as_secs()),
+                        (_, Ok(Ok(status))) => format!("ended without an answer ({status})"),
+                        _ => "ended without an answer".into(),
+                    }));
+                }
+                if !matches!(ended, Ok(Ok(_))) {
                     let _retained = directory.keep();
                     // Killed: it writes nothing more.
                     return Ok(given_up(
@@ -159,7 +171,27 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
     }
     // Preserve the exact executable and request when automatic recovery stops.
     let _retained = directory.keep();
+    if last.receipt.is_none()
+        && let Some(error) = first_run_error
+    {
+        last.diagnostic = Some(match last.diagnostic.take() {
+            Some(diagnostic) => format!("{diagnostic}; first run: {error}"),
+            None => format!("first run: {error}"),
+        });
+    }
     Ok(given_up(cfg, request, last))
+}
+
+/// One line of at most `FIRST_RUN_ERROR_LIMIT` bytes.
+fn bounded(text: &str) -> String {
+    let mut line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    while line.len() > FIRST_RUN_ERROR_LIMIT {
+        line.pop();
+    }
+    line
 }
 
 /// Automatic recovery stopped, and every worker has exited. A worker that
@@ -286,6 +318,7 @@ mod give_up_tests {
             recovery_only: false,
             waiting_caller: None,
             escape_failure: None,
+            first_run_error: None,
         };
         assert!(!crate::settle::from_web(&request));
         let reply = run(&cfg, &request).await.unwrap();
@@ -303,5 +336,10 @@ mod give_up_tests {
             Some("The installation could not be completed or recovered.")
         );
         assert_eq!(receipt.target_version.as_deref(), Some("1.25.3"));
+        let diagnostic = receipt.detail.get("diagnostic").unwrap();
+        assert!(
+            diagnostic.starts_with("first run: ended without an answer (exit"),
+            "{diagnostic}"
+        );
     }
 }

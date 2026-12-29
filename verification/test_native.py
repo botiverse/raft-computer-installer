@@ -2203,9 +2203,10 @@ class InstallerContract(unittest.TestCase):
     def test_an_upgrade_whose_stop_helper_is_lost_recovers_by_itself(self):
         # The helper that runs `raft-computer stop` ends without its completion
         # record (#proj-raft-computer:#280). `stop` outlives it (it could still
-        # stop a restarted service), or has already stopped the service.
-        for finished in (False, True):
-            with self.subTest(stop_finished=finished):
+        # stop a restarted service), or has already stopped the service, or the
+        # first run is lost with the helper and leaves no receipt of its own.
+        for finished, worker_lost in ((False, False), (True, False), (False, True)):
+            with self.subTest(stop_finished=finished, worker_lost=worker_lost):
                 machine = self.machine()
                 machine.json(["install", "--version", "1.0.0"])
                 machine.product(["login"])
@@ -2224,10 +2225,15 @@ class InstallerContract(unittest.TestCase):
                     # is still waiting for `stop`, which waits at the gate.
                     exchange(machine.home, "stop")
                     wait_for(lambda: machine.live() is None)
-                if WINDOWS:
-                    subprocess.run(["taskkill", "/PID", str(helper), "/F"], check=True, capture_output=True)
-                else:
-                    os.kill(helper, signal.SIGKILL)
+                killed = [helper]
+                if worker_lost:
+                    # The worker first: it would answer for a lost helper.
+                    killed.insert(0, json.loads((machine.state / "gate/upgrade.lock").read_text())["pid"])
+                for pid in killed:
+                    if WINDOWS:
+                        subprocess.run(["taskkill", "/PID", str(pid), "/F"], check=True, capture_output=True)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
                 # Recovery ends the lost `stop`, then runs its own, which finds
                 # the gate open.
                 wait_for(lambda: stop not in {pid for pid, _ in process_table()}, timeout=30)
@@ -2238,7 +2244,9 @@ class InstallerContract(unittest.TestCase):
                     return receipt if receipt.get("exitCode", 3) != 3 else None
                 receipt = wait_for(outcome, timeout=60)
                 self.assertEqual(receipt["outcome"], "rolled-back")
-                self.assertIn("command was lost", receipt["detail"]["diagnostic"])
+                diagnostic = receipt["detail"]["diagnostic"]
+                self.assertIn("command was lost", diagnostic)
+                self.assertEqual("; first run: ended without an answer (" in diagnostic, worker_lost, diagnostic)
                 live = wait_for(machine.live)
                 self.assertEqual(live["version"], "1.0.0")
                 self.assertNotEqual(live["generation"], before["generation"])

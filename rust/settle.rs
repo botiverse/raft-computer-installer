@@ -211,6 +211,7 @@ mod tests {
             recovery_only: false,
             waiting_caller: None,
             escape_failure: None,
+            first_run_error: None,
         }
     }
 

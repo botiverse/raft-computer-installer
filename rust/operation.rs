@@ -990,6 +990,9 @@ async fn settle_upgrade(
         if recovered_lost_command {
             reason.push_str("; its product start or stop command was lost");
         }
+        if let Some(error) = plan.detail.get(FIRST_RUN_ERROR) {
+            reason.push_str(&format!("; first run: {error}"));
+        }
         plan.detail.insert("diagnostic".into(), reason);
     }
     if outcome == Outcome::RolledBack
@@ -1350,6 +1353,9 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
     }
     Err(invalid("unexpected operation phase"))
 }
+
+/// `detail.firstRunError`: `Request::first_run_error`.
+pub const FIRST_RUN_ERROR: &str = "firstRunError";
 
 /// Raised when K returns the operation still open. It names no cause of its
 /// own: K's error, saved as the diagnostic just before, does.
@@ -1757,6 +1763,11 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
             ));
         }
         recovery_attempted = true;
+        if same && let Some(error) = &request.first_run_error {
+            previous
+                .detail
+                .insert(FIRST_RUN_ERROR.into(), error.clone());
+        }
         let resumed = resume(cfg, &mut previous, true).await;
         if matches!(&resumed, Err(Error::Locked(_))) {
             return resumed;
@@ -2047,7 +2058,11 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
     };
     let mut plan = Plan {
         format_version: 1,
-        request: request.clone(),
+        // Not `first_run_error`: an older installer may read this plan.
+        request: Request {
+            first_run_error: None,
+            ..request.clone()
+        },
         manifest,
         kind,
         phase: Phase::Preparing,
@@ -2128,6 +2143,7 @@ mod candidate_check_copy_tests {
                 recovery_only: false,
                 waiting_caller: None,
                 escape_failure: None,
+                first_run_error: None,
             };
             let mut result = receipt(
                 &request,
@@ -2170,6 +2186,7 @@ mod earlier_tests {
             recovery_only: false,
             waiting_caller: None,
             escape_failure: None,
+            first_run_error: None,
         };
         let mut result = receipt(
             &request,
@@ -2768,6 +2785,7 @@ mod before_handover_tests {
                 recovery_only: false,
                 waiting_caller: None,
                 escape_failure: None,
+                first_run_error: None,
             };
             let mut result = receipt(
                 &request,
@@ -2978,6 +2996,7 @@ mod already_installed_tests {
                 recovery_only: false,
                 waiting_caller: None,
                 escape_failure: None,
+                first_run_error: None,
             },
             manifest: Manifest {
                 version: target.into(),
