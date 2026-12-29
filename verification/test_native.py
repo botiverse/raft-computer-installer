@@ -1043,8 +1043,9 @@ class InstallerContract(unittest.TestCase):
         old_binary = machine.binary.read_bytes()
         (machine.k / "operation.json").write_text("broken")
         self.server.wrong_hash.add("1.1.0")
-        failed = machine.json(["repair", "--version", "1.1.0"], expected=3)
-        self.assertEqual(failed["receipt"]["outcome"], "unresolved")
+        failed = machine.json(["repair", "--version", "1.1.0"], expected=1)
+        self.assertEqual(failed["receipt"]["outcome"], "failed")
+        self.assertTrue(failed["receipt"]["detail"]["diagnostic"])
         self.assertEqual(machine.binary.read_bytes(), old_binary)
         self.assertEqual(machine.live(), before)
         self.assertFalse((machine.state / "quarantine").exists())
@@ -1077,6 +1078,73 @@ class InstallerContract(unittest.TestCase):
         machine.json(["repair", "--version", "1.1.0"])
         self.assertEqual(machine.live()["version"], "1.1.0")
 
+    def test_a_refused_repair_says_why_and_the_next_request_repairs(self):
+        # An earlier installation is unfinished, so every request is a repair,
+        # and something refuses it before anything is stopped (here a Raft
+        # Desktop registration this version does not know). It used to report
+        # only "An earlier installation could not be recovered" each time.
+        machine = self.machine()
+        machine.json(["install", "--version", "1.0.0"])
+        before = machine.login_start()
+        owner = machine.home / "computer/host-lifecycle-owner.json"
+        owner.write_text('{"formatVersion":99}')
+        healthy = machine.json(["upgrade", "--version", "1.1.0"], expected=2)
+        (machine.k / "operation.json").write_text("broken")
+        for _ in range(2):
+            refused = machine.json(["upgrade", "--version", "1.1.0"], expected=2)
+            self.assert_failure_contract(refused)
+            self.assertEqual(refused["code"], "installation_held")
+            self.assertEqual(refused["receipt"]["outcome"], "held")
+            self.assertEqual(refused["reason"], healthy["reason"])
+            self.assertIn("Update Computer from Raft Desktop", refused["reason"])
+            self.assertEqual(machine.live(), before)
+            machine.json(["status"], expected=3)
+        owner.unlink()
+        repaired = machine.json(["upgrade", "--version", "1.1.0"])
+        self.assertEqual(repaired["receipt"]["outcome"], "repaired")
+        self.assertEqual(machine.live()["version"], "1.1.0")
+
+    def test_a_repair_that_cannot_download_says_so_and_uses_a_package_already_here(self):
+        # The next request repairs from the start, and a package fetched ahead
+        # of the upgrade is used: the connection that fails is not needed.
+        machine = self.machine()
+        machine.json(["install", "--version", "1.0.0"])
+        before = machine.login_start()
+        (machine.k / "operation.json").write_text("broken")
+        self.server.download_redirect = True
+        self.addCleanup(setattr, self.server, "download_redirect", False)
+        for _ in range(2):
+            failed = machine.json(["upgrade", "--version", "1.1.0"], expected=1)
+            self.assert_failure_contract(failed)
+            self.assertEqual(failed["code"], "download_failed")
+            self.assertNotIn("An earlier installation could not be recovered", failed["reason"])
+            self.assertTrue(failed["receipt"]["detail"]["diagnostic"])
+            self.assertEqual(machine.live(), before)
+        package = self.server.releases["1.1.0"]
+        ahead = machine.state / "prefetch/1.1.0" / hashlib.sha256(package).hexdigest()
+        ahead.parent.mkdir(parents=True)
+        ahead.write_bytes(package)
+        support = machine.state / "sidecars/1.1.0/photon_rs_bg.wasm"
+        support.parent.mkdir(parents=True, exist_ok=True)
+        support.write_bytes(self.server.sidecar)
+        repaired = machine.json(["upgrade", "--version", "1.1.0"])
+        self.assertEqual(repaired["receipt"]["outcome"], "repaired")
+        self.assertEqual(machine.live()["version"], "1.1.0")
+
+    def leave_settlement(self, machine, command, version):
+        # What a request leaves when it could not recover an earlier
+        # installation; returns the environment that continues it.
+        (machine.k / "operation.json").write_text("broken")
+        ident = "settlement-retry"
+        operation = machine.state / "operations" / hashlib.sha256(ident.encode()).hexdigest()
+        operation.mkdir(parents=True)
+        (operation / "settlement-failed.json").write_text(json.dumps({
+            "protocolVersion": 1, "id": ident, "command": command, "version": version,
+            "channel": None, "yes": True, "allowDowngrade": False, "presence": "unattended",
+            "approvedBy": "unattended invocation", "recoveryOnly": False,
+        }))
+        return {"RAFT_COMPUTER_OPERATION_ID": ident}
+
     def test_refusal_after_this_requests_own_recovery_attempt_stays_unresolved(self):
         # The supervisor's next worker after a failed settlement (its
         # settlement record exists) has already attempted recovery: a refusal
@@ -1084,17 +1152,8 @@ class InstallerContract(unittest.TestCase):
         machine = self.machine()
         machine.json(["install", "--version", "1.1.0"])
         before = machine.login_start()
-        (machine.k / "operation.json").write_text("broken")
-        ident = "settlement-retry"
-        operation = machine.state / "operations" / hashlib.sha256(ident.encode()).hexdigest()
-        operation.mkdir(parents=True)
-        (operation / "settlement-failed.json").write_text(json.dumps({
-            "protocolVersion": 1, "id": ident, "command": "upgrade", "version": "9.9.9",
-            "channel": None, "yes": True, "allowDowngrade": False, "presence": "unattended",
-            "approvedBy": "unattended invocation", "recoveryOnly": False,
-        }))
-        result = machine.json(["upgrade", "--version", "9.9.9"], expected=3,
-            extra={"RAFT_COMPUTER_OPERATION_ID": ident})
+        extra = self.leave_settlement(machine, "upgrade", "9.9.9")
+        result = machine.json(["upgrade", "--version", "9.9.9"], expected=3, extra=extra)
         self.assert_failure_contract(result)
         self.assertEqual(result["code"], "recovery_unresolved")
         self.assertEqual(result["receipt"]["outcome"], "unresolved")
@@ -1557,24 +1616,29 @@ class InstallerContract(unittest.TestCase):
         # The native installer is an internal detail. When an operation stops
         # part-way (exit 3), the entry script must resume it itself, once, in a
         # fresh process, so the user is never told to run the binary.
-        class FailOnce(set):
+        # The release cannot be resolved for the first process's three runs.
+        class Missing(dict):
+            left = 3
             def __contains__(self, version):
-                if set.__contains__(self, version):
-                    self.discard(version)
-                    return True
-                return False
+                if version == "1.1.0" and self.left:
+                    self.left -= 1
+                    return False
+                return dict.__contains__(self, version)
         machine = self.machine()
         machine.json(["install", "--version", "1.0.0"])
         machine.login_start()
-        (machine.k / "operation.json").write_text("broken")
+        extra = self.leave_settlement(machine, "repair", "1.1.0")
         # Stop the service first: a repair that succeeds must not restart a
         # service the user stopped, so the entry script's retry never spawns a
         # long-lived child under the harness's captured pipes (on Windows that
         # child would inherit them and the capture would never return).
         machine.product(["stop"])
         manifests_before = sum(1 for path in self.server.requests if "1.1.0" in path)
-        self.server.wrong_hash = FailOnce({"1.1.0"})
-        result = machine.run(["repair", "--version", "1.1.0"], bootstrap=True)
+        releases = self.server.releases
+        self.addCleanup(setattr, self.server, "releases", releases)
+        self.server.releases = Missing(releases)
+        result = machine.run(["repair", "--version", "1.1.0"], bootstrap=True, extra=extra)
+        self.assertEqual(self.server.releases.left, 0)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(machine.self_version(), "1.1.0")
         self.assertIsNone(machine.live())
@@ -1588,11 +1652,9 @@ class InstallerContract(unittest.TestCase):
         machine = self.machine()
         machine.json(["install", "--version", "1.0.0"])
         machine.login_start()
-        (machine.k / "operation.json").write_text("broken")
+        extra = self.leave_settlement(machine, "repair", "9.9.9")
         machine.product(["stop"])
-        self.server.wrong_hash.add("1.1.0")
-        self.addCleanup(self.server.wrong_hash.clear)
-        result = machine.run(["repair", "--version", "1.1.0"], bootstrap=True)
+        result = machine.run(["repair", "--version", "9.9.9"], bootstrap=True, extra=extra)
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertNotIn("installer", (result.stdout + result.stderr).lower())
         self.assertEqual(machine.self_version(), "1.0.0")

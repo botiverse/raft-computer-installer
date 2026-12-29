@@ -215,7 +215,11 @@ outlived its kill), recovery ends every `start` and `stop` of this
 installation still running, moves the records to `quarantine/commands-*` and
 goes on: an upgrade returns to the version it came from, with "its product
 start or stop command was lost" in `detail.diagnostic`. A first run that left
-no receipt is named there too ("first run: ..."), also when recovery gives up. A product process
+no receipt is named there too ("first run: ..."), also when recovery gives up.
+A repair that is refused or fails before it stops anything reports its own
+reason and code, not "An earlier installation could not be recovered", and the
+next request repairs again. It uses a package the service already downloaded,
+and gets the first run's time limit, not a recovery's. A product process
 whose command cannot be read stops that recovery (`recovery_unresolved`); a
 new request then repairs the installation.
 

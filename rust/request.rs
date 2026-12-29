@@ -29,7 +29,8 @@ pub struct Request {
     /// the environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escape_failure: Option<String>,
-    /// How this request's first run ended, when it left no receipt: set by the
+    /// How this request's first run ended, when it left no receipt, or the
+    /// first later one that said why ("first run: ..."): set by the
     /// supervisor for the runs after it, so what they report can name it.
     /// Never saved with an operation's plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]

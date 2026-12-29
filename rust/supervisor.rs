@@ -25,9 +25,16 @@ pub const FIRST_ATTEMPT_BUDGET: Duration = Duration::from_secs(1200);
 /// Each recovery worker's deadline.
 pub const RECOVERY_ATTEMPT_BUDGET: Duration = Duration::from_secs(360);
 
-fn attempt_budget(attempt: usize) -> Duration {
+/// `repairs`: this run repairs what an earlier installation left, so it does
+/// a first run's work (downloads and the first check). It gets what the runs
+/// before it left of the first run's time, never less than a recovery's.
+fn attempt_budget(attempt: usize, repairs: bool, elapsed: Duration) -> Duration {
     if attempt == 0 {
         FIRST_ATTEMPT_BUDGET
+    } else if repairs {
+        FIRST_ATTEMPT_BUDGET
+            .saturating_sub(elapsed)
+            .max(RECOVERY_ATTEMPT_BUDGET)
     } else {
         RECOVERY_ATTEMPT_BUDGET
     }
@@ -66,9 +73,11 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
         FailureCode::RecoveryUnresolved,
         "The installation could not be completed or recovered.",
     );
-    // The first run's own failure. Later runs only see what it left behind,
-    // and without this their error would be the only one reported.
+    // The first failure a run leaves without a receipt. Later runs only see
+    // what it left behind, and without this their error would be the only one
+    // reported.
     let mut first_run_error = None;
+    let started = std::time::Instant::now();
     for attempt in 0..3 {
         // Verify every execution, including retries of the retained copy.
         if sha256(&fs::read(&executable)?) != digest {
@@ -94,7 +103,8 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
             .ok_or_else(|| invalid("worker stdout missing"))?;
         // The first operation includes preparation and artifact transfer.
         // Recovery receives a shorter, independent deadline.
-        let budget = attempt_budget(attempt);
+        let repairs = crate::operation::awaits_repair(cfg, &request.id);
+        let budget = attempt_budget(attempt, repairs, started.elapsed());
         let result = timeout(budget, async {
             input.write_all(&serde_json::to_vec(&next)?).await?;
             input.shutdown().await?;
@@ -115,7 +125,7 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
         .await;
         match result {
             Ok(Ok(reply)) => {
-                if reply.exit_code == 2 && next.recovery_only {
+                if reply.exit_code == 2 && next.recovery_only && reply.receipt.is_none() {
                     // A busy recovery has not settled the original operation.
                     // Preserve its executable/request and its unresolved status.
                     last = Reply::failure(
@@ -135,8 +145,11 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
                     }
                     return Ok(reply);
                 } else {
-                    if attempt == 0 && reply.receipt.is_none() {
-                        first_run_error = reply.diagnostic.as_deref().map(bounded);
+                    if first_run_error.is_none() && reply.receipt.is_none() {
+                        first_run_error = reply
+                            .diagnostic
+                            .as_deref()
+                            .map(|error| run_error(attempt, error));
                     }
                     last = reply;
                 }
@@ -144,12 +157,15 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
             answer => {
                 let _ = child.start_kill();
                 let ended = timeout(Duration::from_secs(5), child.wait()).await;
-                if attempt == 0 {
-                    first_run_error = Some(bounded(&match (&answer, &ended) {
-                        (Err(_), _) => format!("ran out of time ({} s)", budget.as_secs()),
-                        (_, Ok(Ok(status))) => format!("ended without an answer ({status})"),
-                        _ => "ended without an answer".into(),
-                    }));
+                if first_run_error.is_none() {
+                    first_run_error = Some(run_error(
+                        attempt,
+                        &match (&answer, &ended) {
+                            (Err(_), _) => format!("ran out of time ({} s)", budget.as_secs()),
+                            (_, Ok(Ok(status))) => format!("ended without an answer ({status})"),
+                            _ => "ended without an answer".into(),
+                        },
+                    ));
                 }
                 if !matches!(ended, Ok(Ok(_))) {
                     let _retained = directory.keep();
@@ -175,11 +191,17 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
         && let Some(error) = first_run_error
     {
         last.diagnostic = Some(match last.diagnostic.take() {
-            Some(diagnostic) => format!("{diagnostic}; first run: {error}"),
-            None => format!("first run: {error}"),
+            Some(diagnostic) => format!("{diagnostic}; {error}"),
+            None => error,
         });
     }
     Ok(given_up(cfg, request, last))
+}
+
+/// `error` with the run it ended, for `Request::first_run_error`.
+fn run_error(attempt: usize, error: &str) -> String {
+    let run = ["first", "second", "third"].get(attempt).unwrap_or(&"last");
+    bounded(&format!("{run} run: {error}"))
 }
 
 /// One line of at most `FIRST_RUN_ERROR_LIMIT` bytes.
@@ -274,6 +296,26 @@ fn persist_durable_installer(cfg: &Config, bytes: &[u8]) -> Result<()> {
         .ok_or_else(|| invalid("invalid durable binary path"))?;
     ensure_dir(parent)?;
     write_durable(&durable, bytes, true)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_repairs_gets_the_time_the_first_run_left() {
+        let secs = Duration::from_secs;
+        assert_eq!(attempt_budget(0, false, secs(0)), FIRST_ATTEMPT_BUDGET);
+        assert_eq!(attempt_budget(1, true, secs(50)), secs(1150));
+        assert_eq!(attempt_budget(1, true, secs(1200)), RECOVERY_ATTEMPT_BUDGET);
+        assert_eq!(attempt_budget(1, false, secs(50)), RECOVERY_ATTEMPT_BUDGET);
+    }
+
+    #[test]
+    fn a_run_error_names_its_run_and_stays_bounded() {
+        assert_eq!(run_error(1, "ran out"), "second run: ran out");
+        assert_eq!(run_error(0, &"x".repeat(400)).len(), FIRST_RUN_ERROR_LIMIT);
+    }
 }
 
 #[cfg(test)]

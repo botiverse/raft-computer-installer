@@ -124,6 +124,26 @@ fn mark_damage(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// A repair that ended before it changed anything: the next request repairs
+/// too, and starts the service again if this one was going to.
+fn keep_damage(cfg: &Config, running: Option<bool>) -> Result<()> {
+    if running == Some(true) {
+        return write_json(
+            &damage_path(cfg),
+            &serde_json::json!({"formatVersion":1,"requiresRepair":true,"running":true}),
+        );
+    }
+    mark_damage(cfg)
+}
+
+/// What `keep_damage` saved; None when it saved nothing.
+fn damage_running(cfg: &Config) -> Option<bool> {
+    json::<serde_json::Value>(&damage_path(cfg))
+        .ok()?
+        .get("running")?
+        .as_bool()
+}
+
 fn clear_damage(cfg: &Config) -> Result<()> {
     match fs::remove_file(damage_path(cfg)) {
         Ok(()) => sync_dir(&cfg.installer_dir),
@@ -221,6 +241,14 @@ pub(crate) enum Record {
     },
     /// A folder or plan that cannot be read.
     Unreadable,
+}
+
+/// Whether this request's next run repairs from the start: an earlier
+/// installation could not be recovered (`settlement-failed.json`) and no
+/// repair of its own is saved yet.
+pub(crate) fn awaits_repair(cfg: &Config, id: &str) -> bool {
+    exists(&directory(cfg, id).join("settlement-failed.json")).unwrap_or(false)
+        && matches!(exists(&plan_path(cfg, id)), Ok(false))
 }
 
 pub(crate) fn record(cfg: &Config, id: &str) -> Record {
@@ -330,7 +358,16 @@ fn finish(
         result.reason = Some(reason);
     }
     result.detail = plan.detail.clone();
-    result.preserve_unresolved(plan.inherited_unresolved);
+    // A repair is refused (held) or failed only before it stopped or replaced
+    // anything, so this request is settled, and its own reason says why. What
+    // the earlier installation left stays, and the next request repairs it.
+    // Left unresolved, a recovery run would replace that reason, and the next
+    // request would first resume this one instead of repairing.
+    let untouched = matches!(outcome, Outcome::Held | Outcome::Failed);
+    if plan.inherited_unresolved && untouched {
+        keep_damage(cfg, plan.running)?;
+    }
+    result.preserve_unresolved(plan.inherited_unresolved && !untouched);
     let result = result.finish(cfg)?;
     if result.outcome != Outcome::Unresolved {
         settle_terminal_metadata(cfg, &result);
@@ -630,15 +667,10 @@ async fn upgrade(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
     let downloads_end = artifact::download_deadline();
     if plan.phase == Phase::Preparing {
         if recovery {
-            return finish(
+            return interrupted(
                 cfg,
                 plan,
-                Outcome::Failed,
-                Some((
-                    FailureCode::InterruptedBeforeStart,
-                    "Installation was interrupted before the upgrade started.".into(),
-                )),
-                "Installation was interrupted before the upgrade started. Run the same install command again.",
+                "Installation was interrupted before the upgrade started.",
             );
         }
         if already_installed(cfg, plan).await? {
@@ -907,16 +939,10 @@ async fn execute_upgrade(
                 }
             }
             _ => {
-                return finish(
+                return interrupted(
                     cfg,
                     plan,
-                    Outcome::Failed,
-                    Some((
-                        FailureCode::InterruptedBeforeStart,
-                        "Installation was interrupted before the upgrade transaction started."
-                            .into(),
-                    )),
-                    "Installation was interrupted before the upgrade transaction started. Run the same install command again.",
+                    "Installation was interrupted before the upgrade transaction started.",
                 )
                 .map(Err);
             }
@@ -991,7 +1017,7 @@ async fn settle_upgrade(
             reason.push_str("; its product start or stop command was lost");
         }
         if let Some(error) = plan.detail.get(FIRST_RUN_ERROR) {
-            reason.push_str(&format!("; first run: {error}"));
+            reason.push_str(&format!("; {error}"));
         }
         plan.detail.insert("diagnostic".into(), reason);
     }
@@ -1092,15 +1118,10 @@ async fn settle_upgrade(
 async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply> {
     if plan.phase == Phase::Preparing {
         if recovery {
-            return finish(
+            return interrupted(
                 cfg,
                 plan,
-                Outcome::Failed,
-                Some((
-                    FailureCode::InterruptedBeforeStart,
-                    "Installation was interrupted before changing installed files.".into(),
-                )),
-                "Installation was interrupted before changing installed files. Run the same install command again.",
+                "Installation was interrupted before changing installed files.",
             );
         }
         let started = Instant::now();
@@ -1352,6 +1373,26 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
         return finish(cfg, plan, outcome, None, line);
     }
     Err(invalid("unexpected operation phase"))
+}
+
+/// A run that ended before it recorded a result, found by the recovery run
+/// after it: nothing was changed. Why it ended is the earlier run's error.
+fn interrupted(cfg: &Config, plan: &mut Plan, reason: &str) -> Result<Reply> {
+    if !plan.detail.contains_key("diagnostic") {
+        let earlier = report::read(cfg, &plan.request.id)?
+            .and_then(|mut receipt| receipt.detail.remove("diagnostic"))
+            .or_else(|| plan.detail.get(FIRST_RUN_ERROR).cloned());
+        if let Some(earlier) = earlier {
+            plan.detail.insert("diagnostic".into(), earlier);
+        }
+    }
+    finish(
+        cfg,
+        plan,
+        Outcome::Failed,
+        Some((FailureCode::InterruptedBeforeStart, reason.into())),
+        format!("{reason} Run the same install command again."),
+    )
 }
 
 /// `detail.firstRunError`: `Request::first_run_error`.
@@ -2068,7 +2109,11 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
         phase: Phase::Preparing,
         from_version: from,
         inherited_unresolved: unresolved,
-        running: if unresolved { previous_running } else { None },
+        running: if unresolved {
+            previous_running.or_else(|| damage_running(cfg))
+        } else {
+            None
+        },
         setup_succeeded: false,
         next_step: None,
         detail: BTreeMap::new(),
@@ -2165,6 +2210,44 @@ mod candidate_check_copy_tests {
             assert_eq!(reply.exit_code, 1);
             assert_eq!(reply.code, Some(code));
         }
+    }
+}
+
+#[cfg(test)]
+mod damage_tests {
+    use super::*;
+
+    /// A repair that failed before it changed anything leaves the next one
+    /// to start a service that an even earlier run had stopped.
+    #[test]
+    fn a_failed_repair_keeps_that_the_service_was_running() {
+        let home = tempfile::tempdir().unwrap();
+        let state_home = home.path().join(".raft");
+        let cfg = Config {
+            user_home: home.path().to_path_buf(),
+            k_state: state_home.join("computer/k"),
+            installer_dir: state_home.join("computer/installer"),
+            state_home,
+            install_dir: home.path().join(".local/bin"),
+            binary: home.path().join(".local/bin/raft-computer"),
+            sidecar: home.path().join(".local/bin/photon_rs_bg.wasm"),
+            hands_origin: "https://hands.build".into(),
+            hands_app: "raft-computer-cli".into(),
+            waiting_caller: None,
+        };
+        assert_eq!(damage_running(&cfg), None);
+        for running in [None, Some(false)] {
+            keep_damage(&cfg, running).unwrap();
+            assert!(exists(&damage_path(&cfg)).unwrap());
+            assert_eq!(damage_running(&cfg), None);
+        }
+        keep_damage(&cfg, Some(true)).unwrap();
+        assert_eq!(damage_running(&cfg), Some(true));
+        // A later mark does not lose it.
+        mark_damage(&cfg).unwrap();
+        assert_eq!(damage_running(&cfg), Some(true));
+        clear_damage(&cfg).unwrap();
+        assert_eq!(damage_running(&cfg), None);
     }
 }
 
