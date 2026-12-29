@@ -358,6 +358,7 @@ async fn settle_k(cfg: &Config) -> Result<bool> {
     if let OperationRead::Observed { operation } = FileStore::new(&cfg.k_state).read_operation()
         && operation.outcome.is_none()
     {
+        computer::settle_lost_commands(cfg, &operation.id).await?;
         runner::create(
             cfg.clone(),
             Arc::new(OfflineSource),
@@ -976,6 +977,7 @@ async fn settle_upgrade(
     let Some(outcome) = operation.outcome else {
         return Err(Error::Uncertain(STILL_REQUIRES_RECOVERY.into()));
     };
+    let recovered_lost_command = plan.detail.contains_key("commandQuarantine");
     let outcome = match outcome {
         k_carrier::state::Outcome::Promoted => Outcome::Promoted,
         k_carrier::state::Outcome::RolledBack => Outcome::RolledBack,
@@ -983,7 +985,11 @@ async fn settle_upgrade(
         k_carrier::state::Outcome::Held => Outcome::Held,
         k_carrier::state::Outcome::Failed => Outcome::Failed,
     };
-    if let Some(reason) = operation.reason {
+    if let Some(mut reason) = operation.reason {
+        // K only knows that the run crashed; say what recovery found.
+        if recovered_lost_command {
+            reason.push_str("; its product start or stop command was lost");
+        }
         plan.detail.insert("diagnostic".into(), reason);
     }
     if outcome == Outcome::RolledBack
@@ -1164,7 +1170,7 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
         // The K writer lock is held while the old controller and product effects
         // are fenced and the product is stopped. It is reacquired by quarantine.
         let _lock = UpgradeLock::acquire(&cfg.k_state)?;
-        host::fence_controllers_for_repair(cfg).await?;
+        host::fence_controllers(cfg).await?;
         let mut forced = Vec::new();
         if computer::wait_for_repair(cfg).await? {
             // A crashed helper might have left its native CLI child behind.
@@ -1505,6 +1511,15 @@ async fn resume(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply> 
         // lifetimes before rebinding. Explicit repair retains its separate
         // handling for abandoned command records.
         if !(plan.kind == Kind::Repair && matches!(plan.phase, Phase::Ready | Phase::Stopping)) {
+            // A helper that ended without its completion record would fail that
+            // fence for every worker of this request: settle it first.
+            if let Some(path) = computer::settle_lost_commands(cfg, &plan.request.id).await? {
+                plan.detail.insert(
+                    "commandQuarantine".into(),
+                    path.to_string_lossy().into_owned(),
+                );
+                save(cfg, plan)?;
+            }
             runner::fence(cfg).await?;
         }
         host::bind_recovery_caller(cfg, &plan.request.id).await?;

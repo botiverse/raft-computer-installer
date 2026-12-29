@@ -208,6 +208,16 @@ operation, ran K's recovery, or is the supervisor's next worker after a failed
 settlement) or started its own repair stays `unresolved`
 (`recovery_unresolved`), so the supervisor and the entry script keep retrying.
 
+The installer runs the product's `start` and `stop` through a helper that
+saves a record before the command and marks it completed after. When that
+helper ends without completing its record (it was killed, or the command
+outlived its kill), recovery ends every `start` and `stop` of this
+installation still running, moves the records to `quarantine/commands-*` and
+goes on: an upgrade returns to the version it came from, with "its product
+start or stop command was lost" in `detail.diagnostic`. A product process
+whose command cannot be read stops that recovery (`recovery_unresolved`); a
+new request then repairs the installation.
+
 An upgrade uses a package the Computer service prefetched while the machine
 was idle (#140). The service downloads, verifies and executes nothing else: it
 writes `<RAFT_HOME>/computer/installer/prefetch/<version>/<sha256>`, where

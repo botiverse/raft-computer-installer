@@ -434,9 +434,10 @@ async fn settle_stopped(cfg: &Config, grace: Duration) -> Result<Vec<u32>> {
     Ok(forced)
 }
 
-/// Repair uses the same controller lifetime fence without asking a new
-/// controller to accept an abandoned product-command record as completed.
-pub async fn fence_controllers_for_repair(cfg: &Config) -> Result<()> {
+/// Repair, and recovery after a lost product command, use the same controller
+/// lifetime fence without asking a new controller to accept an abandoned
+/// product-command record as completed.
+pub async fn fence_controllers(cfg: &Config) -> Result<()> {
     let directory = cfg.k_state.join("controllers");
     if !k_carrier::storage::exists(&directory)? {
         return Ok(());

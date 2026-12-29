@@ -122,6 +122,9 @@ pub fn is_client_entry<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> bool {
     })
 }
 
+/// `command_word` of a process whose arguments could not be read.
+pub const UNREADABLE_COMMAND: &str = "arguments unreadable";
+
 /// Which command of the product binary this process runs, for a diagnostic:
 /// its first argument when that is a plain command word, never any other
 /// argument (a path or a name can be private).
@@ -129,7 +132,7 @@ pub fn command_word(identity: &Identity) -> String {
     match native::arguments(identity.pid) {
         // The PID may have been reused while reading.
         Ok(Some(argv)) if matches!(matches(identity), Ok(true)) => command_word_of(&argv),
-        _ => "arguments unreadable".into(),
+        _ => UNREADABLE_COMMAND.into(),
     }
 }
 

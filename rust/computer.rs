@@ -798,6 +798,40 @@ pub async fn preserve_commands_after_stop(
         cfg,
         "product remains active while preserving command records",
     )?;
+    quarantine_commands(cfg, id)
+}
+
+/// Settles the product command of a helper that ended without its completion
+/// record, so ordinary recovery can go on; None when there is none. The
+/// record alone cannot say whether the command it started is over, so the
+/// command itself is ended: every controller and helper has exited (nothing
+/// can start another), then every `start` or `stop` of this installation is
+/// terminated and proven gone. The service is left to the recovery, which
+/// stops it as usual. A product process whose command cannot be read could be
+/// either, so the record stays and the result is uncertain, as before.
+pub async fn settle_lost_commands(cfg: &Config, id: &str) -> Result<Option<std::path::PathBuf>> {
+    crate::host::fence_controllers(cfg).await?;
+    if !wait_for_repair(cfg).await? {
+        return Ok(None);
+    }
+    let mut lost = Vec::new();
+    for process in crate::host::installed_product_processes(cfg)? {
+        match process::command_word(&process).as_str() {
+            "start" | "stop" => lost.push(process),
+            process::UNREADABLE_COMMAND if !process::is_gone(&process) => {
+                return Err(Error::Uncertain(
+                    "a product process may be an unfinished lifecycle command".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    process::terminate(&lost).await?;
+    quarantine_commands(cfg, id)
+}
+
+/// Keeps the command records as evidence, out of the way of `fence`.
+fn quarantine_commands(cfg: &Config, id: &str) -> Result<Option<std::path::PathBuf>> {
     let directory = cfg.installer_dir.join("commands");
     if fs::read_dir(&directory)?.next().is_none() {
         return Ok(None);

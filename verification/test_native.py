@@ -14,7 +14,7 @@ import time
 import unittest
 import urllib.parse
 
-from harness import DIST, SUFFIX, TARGET, WINDOWS, Machine, ReleaseServer, exchange, sha, wait_for
+from harness import DIST, SUFFIX, TARGET, WINDOWS, Machine, ReleaseServer, exchange, process_table, sha, wait_for
 from test_no_installer_wording import runtime_offenders
 
 def gate_pid(gate):
@@ -2199,6 +2199,53 @@ class InstallerContract(unittest.TestCase):
                     if parent.poll() is None:
                         parent.kill()
                         parent.communicate(timeout=10)
+
+    def test_an_upgrade_whose_stop_helper_is_lost_recovers_by_itself(self):
+        # The helper that runs `raft-computer stop` ends without its completion
+        # record (#proj-raft-computer:#280). `stop` outlives it (it could still
+        # stop a restarted service), or has already stopped the service.
+        for finished in (False, True):
+            with self.subTest(stop_finished=finished):
+                machine = self.machine()
+                machine.json(["install", "--version", "1.0.0"])
+                machine.product(["login"])
+                subprocess.run([str(machine.binary), "start"], check=True, timeout=20,
+                    env=machine.env({"RCI_FIXTURE_INSTALLER": str(self.server.installer)}))
+                before = wait_for(machine.live)
+                gate = machine.home / "stop.gate"
+                exchange(machine.home, "upgrade", id="lost-helper", env={"RCI_FIXTURE_STOP_GATE": str(gate)})
+                wait_for(gate.exists, timeout=40)
+                stop = json.loads(gate.read_text())["pid"]
+                record, = (machine.state / "commands").glob("*.json")
+                helper = json.loads(record.read_text())["helper"]["pid"]
+                self.assertNotIn(helper, (stop, os.getpid(), 0, 1))
+                if finished:
+                    # Its service is gone before the helper is, and the helper
+                    # is still waiting for `stop`, which waits at the gate.
+                    exchange(machine.home, "stop")
+                    wait_for(lambda: machine.live() is None)
+                if WINDOWS:
+                    subprocess.run(["taskkill", "/PID", str(helper), "/F"], check=True, capture_output=True)
+                else:
+                    os.kill(helper, signal.SIGKILL)
+                # Recovery ends the lost `stop`, then runs its own, which finds
+                # the gate open.
+                wait_for(lambda: stop not in {pid for pid, _ in process_table()}, timeout=30)
+                gate.with_suffix(".release").touch()
+                path = machine.state / "receipts" / (sha(b"lost-helper") + ".json")
+                def outcome():
+                    receipt = json.loads(path.read_text()) if path.exists() else {}
+                    return receipt if receipt.get("exitCode", 3) != 3 else None
+                receipt = wait_for(outcome, timeout=60)
+                self.assertEqual(receipt["outcome"], "rolled-back")
+                self.assertIn("command was lost", receipt["detail"]["diagnostic"])
+                live = wait_for(machine.live)
+                self.assertEqual(live["version"], "1.0.0")
+                self.assertNotEqual(live["generation"], before["generation"])
+                self.assertIn("commands-", receipt["detail"]["commandQuarantine"])
+                self.assertEqual(list((machine.state / "commands").glob("*.json")), [])
+                self.assertEqual(machine.json(["upgrade", "--version", "1.1.0"])["receipt"]["outcome"], "promoted")
+                self.assertEqual(machine.live()["version"], "1.1.0")
 
     def test_attended_install_does_not_login_start_or_print_a_setup_hint(self):
         machine = self.machine()
