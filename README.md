@@ -205,8 +205,9 @@ unresolved, and before it attempted any recovery itself, fails with
 records are left for the repair, and the refusal's own code stays in
 `detail.requestCode`. A request that did attempt recovery (resumed the earlier
 operation, ran K's recovery, or is the supervisor's next worker after a failed
-settlement) or started its own repair stays `unresolved`
-(`recovery_unresolved`), so the supervisor and the entry script keep retrying.
+settlement) stays `unresolved` (`recovery_unresolved`), so the supervisor and
+the entry script keep retrying. So does one whose own repair already stopped or
+replaced something; a repair that ends before that is described below.
 
 The installer runs the product's `start` and `stop` through a helper that
 saves a record before the command and marks it completed after. When that
@@ -216,9 +217,12 @@ installation still running, moves the records to `quarantine/commands-*` and
 goes on: an upgrade returns to the version it came from, with "its product
 start or stop command was lost" in `detail.diagnostic`. A first run that left
 no receipt is named there too ("first run: ..."), also when recovery gives up.
+The lost command's lock on the Computer can stay for 60 s: a `start` refused
+for it is repeated for that long.
 A repair that is refused or fails before it stops anything reports its own
 reason and code, not "An earlier installation could not be recovered", and the
-next request repairs again. It uses a package the service already downloaded,
+next request repairs again. When the recovery before it left the Computer down,
+the result says so. It uses a package the service already downloaded,
 and gets the first run's time limit, not a recovery's. A product process
 whose command cannot be read stops that recovery (`recovery_unresolved`); a
 new request then repairs the installation.

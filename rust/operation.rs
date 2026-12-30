@@ -367,8 +367,14 @@ fn finish(
     if plan.inherited_unresolved && untouched {
         keep_damage(cfg, plan.running)?;
         // This request's own recovery, before the repair, may have stopped the
-        // service and failed to start it again.
-        if plan.running == Some(true) && host::installed_product_processes(cfg)?.is_empty() {
+        // service and failed to start it again. A repair that ends this early
+        // may know only from the earlier upgrade that the service ran.
+        let ran = plan
+            .running
+            .or_else(|| host::read(cfg).ok().map(|state| state.running));
+        if ran == Some(true)
+            && host::installed_product_processes(cfg).is_ok_and(|found| found.is_empty())
+        {
             say_not_running(&mut result);
         }
     }
@@ -383,7 +389,7 @@ fn finish(
 /// Puts that the Computer is down in place of "Nothing was changed.".
 fn say_not_running(result: &mut Receipt) {
     const UNCHANGED: &str = "Nothing was changed.";
-    let (line, state) = recovery_hint_copy(Some(""), Some(false));
+    const DOWN: &str = "Raft Computer was not running when this finished.";
     let say = |text: &str, state: &str| {
         bounded_line(if text.contains(UNCHANGED) {
             text.replacen(UNCHANGED, state, 1)
@@ -391,8 +397,8 @@ fn say_not_running(result: &mut Receipt) {
             format!("{text} {state}")
         })
     };
-    result.line = say(&result.line, &line);
-    result.reason = result.reason.as_deref().map(|reason| say(reason, &state));
+    result.line = say(&result.line, &format!("{DOWN} Run `raft-computer start`."));
+    result.reason = result.reason.as_deref().map(|reason| say(reason, DOWN));
 }
 
 /// Marks that this request could not recover an earlier installation.
@@ -2323,18 +2329,18 @@ mod earlier_tests {
         say_not_running(&mut result);
         assert_eq!(
             result.line,
-            "Could not download it. Raft Computer is not running. Run `raft-computer start`. Run it again."
+            "Could not download it. Raft Computer was not running when this finished. Run `raft-computer start`. Run it again."
         );
         assert_eq!(
             result.reason.as_deref(),
-            Some("Could not download it. Raft Computer is not running.")
+            Some("Could not download it. Raft Computer was not running when this finished.")
         );
         result.line = "The disk is full.".into();
         result.reason = None;
         say_not_running(&mut result);
         assert_eq!(
             result.line,
-            "The disk is full. Raft Computer is not running. Run `raft-computer start`."
+            "The disk is full. Raft Computer was not running when this finished. Run `raft-computer start`."
         );
         assert_eq!(result.reason, None);
     }
