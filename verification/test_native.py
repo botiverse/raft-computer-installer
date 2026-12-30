@@ -2291,6 +2291,13 @@ class InstallerContract(unittest.TestCase):
                 if worker_lost:
                     # The worker first: it would answer for a lost helper.
                     killed.insert(0, json.loads((machine.state / "gate/upgrade.lock").read_text())["pid"])
+                    # And a controller that was killed while it wrote its record.
+                    ended = subprocess.Popen([sys.executable, "-c", ""])
+                    ended.wait()
+                    (machine.k / "controllers" / f"{ended.pid}-empty.json").touch()
+                # The lost command's lock stays behind and refuses `start`.
+                refused = machine.home / "fixture-refused-starts"
+                refused.write_text("..")
                 for pid in killed:
                     if WINDOWS:
                         subprocess.run(["taskkill", "/PID", str(pid), "/F"], check=True, capture_output=True)
@@ -2306,6 +2313,7 @@ class InstallerContract(unittest.TestCase):
                     return receipt if receipt.get("exitCode", 3) != 3 else None
                 receipt = wait_for(outcome, timeout=60)
                 self.assertEqual(receipt["outcome"], "rolled-back")
+                self.assertEqual(refused.read_text(), "")
                 diagnostic = receipt["detail"]["diagnostic"]
                 self.assertIn("command was lost", diagnostic)
                 self.assertEqual("; first run: ended without an answer (" in diagnostic, worker_lost, diagnostic)

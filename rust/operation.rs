@@ -366,6 +366,11 @@ fn finish(
     let untouched = matches!(outcome, Outcome::Held | Outcome::Failed);
     if plan.inherited_unresolved && untouched {
         keep_damage(cfg, plan.running)?;
+        // This request's own recovery, before the repair, may have stopped the
+        // service and failed to start it again.
+        if plan.running == Some(true) && host::installed_product_processes(cfg)?.is_empty() {
+            say_not_running(&mut result);
+        }
     }
     result.preserve_unresolved(plan.inherited_unresolved && !untouched);
     let result = result.finish(cfg)?;
@@ -373,6 +378,29 @@ fn finish(
         settle_terminal_metadata(cfg, &result);
     }
     Ok(Reply::receipt(result))
+}
+
+/// Puts that the Computer is down in place of "Nothing was changed.".
+fn say_not_running(result: &mut Receipt) {
+    const UNCHANGED: &str = "Nothing was changed.";
+    let (line, state) = recovery_hint_copy(Some(""), Some(false));
+    let say = |text: &str, state: &str| {
+        bounded_line(if text.contains(UNCHANGED) {
+            text.replacen(UNCHANGED, state, 1)
+        } else {
+            format!("{text} {state}")
+        })
+    };
+    result.line = say(&result.line, &line);
+    result.reason = result.reason.as_deref().map(|reason| say(reason, &state));
+}
+
+/// Marks that this request could not recover an earlier installation.
+fn save_settlement(path: &std::path::Path, request: &Request) -> Result<()> {
+    // Not `first_run_error`: an older installer may read this record.
+    let mut request = request.clone();
+    request.first_run_error = None;
+    write_json(path, &request)
 }
 
 // A durable terminal result is authoritative. Failure to retire housekeeping
@@ -1825,7 +1853,7 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
             // K may have retained its claim in this worker. The next worker
             // must enter the repair decision, not repeat the same failed
             // recovery and then compete with its own retained claim again.
-            write_json(&settlement, request)?;
+            save_settlement(&settlement, request)?;
             return Ok(Reply::failure(
                 &request.id,
                 3,
@@ -1872,7 +1900,7 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
                 ));
             }
             unresolved = true;
-            write_json(&settlement, request)?;
+            save_settlement(&settlement, request)?;
             if error.is_uncertain() {
                 return Ok(Reply::failure(
                     &request.id,
@@ -2255,8 +2283,8 @@ mod damage_tests {
 mod earlier_tests {
     use super::*;
 
-    fn refused() -> Receipt {
-        let request = Request {
+    fn supervisor_request() -> Request {
+        Request {
             protocol_version: 1,
             id: "request".into(),
             command: "upgrade".into(),
@@ -2270,7 +2298,11 @@ mod earlier_tests {
             waiting_caller: None,
             escape_failure: None,
             first_run_error: None,
-        };
+        }
+    }
+
+    fn refused() -> Receipt {
+        let request = supervisor_request();
         let mut result = receipt(
             &request,
             Some("9.9.9".into()),
@@ -2281,6 +2313,44 @@ mod earlier_tests {
         result.code = Some(FailureCode::ReleaseResolutionFailed);
         result.reason = Some("The requested Raft Computer release could not be resolved.".into());
         result
+    }
+
+    #[test]
+    fn a_repair_that_leaves_the_computer_down_says_so() {
+        let mut result = refused();
+        result.line = "Could not download it. Nothing was changed. Run it again.".into();
+        result.reason = Some("Could not download it. Nothing was changed.".into());
+        say_not_running(&mut result);
+        assert_eq!(
+            result.line,
+            "Could not download it. Raft Computer is not running. Run `raft-computer start`. Run it again."
+        );
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("Could not download it. Raft Computer is not running.")
+        );
+        result.line = "The disk is full.".into();
+        result.reason = None;
+        say_not_running(&mut result);
+        assert_eq!(
+            result.line,
+            "The disk is full. Raft Computer is not running. Run `raft-computer start`."
+        );
+        assert_eq!(result.reason, None);
+    }
+
+    /// A field an older installer does not know would make it call the
+    /// record unreadable.
+    #[test]
+    fn a_settlement_record_does_not_carry_the_first_run_s_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settlement-failed.json");
+        let mut request = supervisor_request();
+        save_settlement(&path, &request).unwrap();
+        let without = fs::read(&path).unwrap();
+        request.first_run_error = Some("first run: ran out of time".into());
+        save_settlement(&path, &request).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), without);
     }
 
     #[test]
