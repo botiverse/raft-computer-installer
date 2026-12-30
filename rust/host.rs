@@ -434,32 +434,25 @@ async fn settle_stopped(cfg: &Config, grace: Duration) -> Result<Vec<u32>> {
     Ok(forced)
 }
 
-/// Repair uses the same controller lifetime fence without asking a new
-/// controller to accept an abandoned product-command record as completed.
-pub async fn fence_controllers_for_repair(cfg: &Config) -> Result<()> {
+/// Repair, and recovery after a lost product command, use the same controller
+/// lifetime fence without asking a new controller to accept an abandoned
+/// product-command record as completed.
+pub async fn fence_controllers(cfg: &Config) -> Result<()> {
     let directory = cfg.k_state.join("controllers");
     if !k_carrier::storage::exists(&directory)? {
         return Ok(());
     }
     let deadline = Instant::now() + Duration::from_secs(110);
     for entry in fs::read_dir(&directory)? {
-        let entry = entry?;
-        let record: Value = serde_json::from_slice(&fs::read(entry.path())?)?;
-        let pid = record
-            .get("pid")
-            .and_then(Value::as_u64)
-            .and_then(|pid| u32::try_from(pid).ok())
+        // The name says it all, as for K: a controller killed while it wrote
+        // its record leaves an empty one.
+        let name = entry?.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|name| name.split_once('-'))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok())
             .filter(|pid| *pid > 1)
             .ok_or_else(|| Error::Uncertain("controller lifetime record is unreadable".into()))?;
-        let name = entry.file_name();
-        if !name
-            .to_str()
-            .is_some_and(|name| name.starts_with(&format!("{pid}-")))
-        {
-            return Err(Error::Uncertain(
-                "controller lifetime identity mismatch".into(),
-            ));
-        }
         while k_carrier::lock::process_alive(pid) {
             if Instant::now() >= deadline {
                 return Err(Error::Uncertain(
@@ -657,12 +650,13 @@ async fn wait_ready(
 /// How long after the `start` action began another `start` command may begin.
 /// One connection attempt of the product may hang for 30 s, as long as its
 /// `start` command waits, so a single command can miss a network that answers
-/// the next attempt; this gives three on a machine that is not slow.
+/// the next attempt; this gives three on a machine that is not slow. It also
+/// outlasts the lock of a killed product command (`waits_for_lock`).
 /// K ends the action after 120 s (runner.rs `controller`), and a command must
 /// end by itself before that: `computer::lifecycle` kills it after 45 s, and
 /// a killed one leaves the product's lock behind for up to a minute, which
 /// refuses the `stop` and `start` of the rollback.
-const CONNECT_REPEAT_WINDOW: Duration = Duration::from_secs(65);
+const START_REPEAT_WINDOW: Duration = Duration::from_secs(65);
 
 /// The product's `start` gave up while its service runs this version and only
 /// the connection to the server is missing. Its message names the reason for
@@ -683,13 +677,21 @@ fn waits_for_connection(failure: &computer::LifecycleFailure) -> bool {
             .any(|reason| failure.stderr_tail.contains(reason))
 }
 
-/// Runs `attempt` (one `start`), and again while only the connection is
-/// missing, as long as one may begin before `last_begin`. `start` on a
-/// running service starts nothing: it waits for the service that is there.
-/// Not connecting in time stays a failure: a version that cannot connect
-/// could not be repaired remotely.
-async fn start_until_connected<T, F>(
+/// The product's `start` was refused because another command holds the
+/// product's lock, and did nothing. A killed command (always how one is ended
+/// on Windows) leaves its lock behind, and nobody may take it for 60 s.
+fn waits_for_lock(failure: &computer::LifecycleFailure) -> bool {
+    failure.kind == "nonzero-exit" && failure.stderr_tail.contains("CONCURRENT_OPERATION")
+}
+
+/// Runs `attempt` (one `start`), and again while it fails for a reason that
+/// `passes` with time, as long as one may begin before `last_begin`. `start`
+/// on a running service starts nothing: it waits for the service that is
+/// there. Not connecting in time stays a failure: a version that cannot
+/// connect could not be repaired remotely.
+async fn start_while_it_passes<T, F>(
     last_begin: Instant,
+    passes: impl Fn(&computer::LifecycleFailure) -> bool,
     mut attempt: impl FnMut() -> F,
 ) -> std::result::Result<T, ProductStartError>
 where
@@ -697,7 +699,7 @@ where
 {
     loop {
         let failure = match attempt().await {
-            Err(failure) if waits_for_connection(&failure.failure) => failure,
+            Err(failure) if passes(&failure.failure) => failure,
             result => return result,
         };
         let next = Instant::now() + Duration::from_secs(1);
@@ -713,9 +715,11 @@ pub async fn start_product(
     unit: Option<&crate::systemd::ServiceUnit>,
     supervisor: Option<&crate::host_supervisor::HostSupervisor>,
 ) -> Result<Evidence> {
-    start_product_attempt(cfg, unit, supervisor)
-        .await
-        .map_err(|failure| failure.error)
+    start_while_it_passes(Instant::now() + START_REPEAT_WINDOW, waits_for_lock, || {
+        start_product_attempt(cfg, unit, supervisor)
+    })
+    .await
+    .map_err(|failure| failure.error)
 }
 
 fn preserve_start_failure(
@@ -847,13 +851,13 @@ async fn start(cfg: &Config, slot: Slot) -> Result<()> {
         require_no_product(cfg, "product became active before publication")?;
         publish(cfg, slot)?;
         let evidence = if record.running {
-            // The restored version is not waited for: the recovery workers
-            // already start it up to three times.
-            let last_begin = match slot {
-                Slot::Experiment => began + CONNECT_REPEAT_WINDOW,
-                Slot::Stable => began,
+            // The restored version is not waited for until it connects: the
+            // recovery workers already start it up to three times.
+            let passes = |failure: &computer::LifecycleFailure| {
+                waits_for_lock(failure)
+                    || (slot == Slot::Experiment && waits_for_connection(failure))
             };
-            match start_until_connected(last_begin, || {
+            match start_while_it_passes(began + START_REPEAT_WINDOW, passes, || {
                 start_product_attempt(
                     cfg,
                     record.service_unit.as_ref(),
@@ -1054,15 +1058,16 @@ mod connect_wait_tests {
     ) -> (std::result::Result<(), ProductStartError>, Vec<Duration>) {
         let started = Instant::now();
         let mut begun = Vec::new();
-        let result = start_until_connected(started + CONNECT_REPEAT_WINDOW, || {
-            let (seconds, outcome) = attempts[begun.len().min(attempts.len() - 1)];
-            begun.push(started.elapsed());
-            async move {
-                sleep(Duration::from_secs(seconds)).await;
-                outcome.map_or(Ok(()), |(kind, stderr)| Err(failure(kind, stderr)))
-            }
-        })
-        .await;
+        let result =
+            start_while_it_passes(started + START_REPEAT_WINDOW, waits_for_connection, || {
+                let (seconds, outcome) = attempts[begun.len().min(attempts.len() - 1)];
+                begun.push(started.elapsed());
+                async move {
+                    sleep(Duration::from_secs(seconds)).await;
+                    outcome.map_or(Ok(()), |(kind, stderr)| Err(failure(kind, stderr)))
+                }
+            })
+            .await;
         (result, begun)
     }
 
@@ -1128,6 +1133,32 @@ mod connect_wait_tests {
             "Not ready: runner-absent"
         );
         assert_eq!(begun.len(), 2);
+    }
+
+    /// The lock of a killed command is free after 60 s at the latest; a
+    /// refused `start` ends after about 6 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_refused_for_the_lock_outlasts_the_lock_of_a_killed_command() {
+        let started = Instant::now();
+        let result = start_while_it_passes(
+            started + START_REPEAT_WINDOW,
+            waits_for_lock,
+            || async move {
+                sleep(Duration::from_secs(6)).await;
+                if started.elapsed() > Duration::from_secs(60) {
+                    return Ok(());
+                }
+                Err(failure(
+                    "nonzero-exit",
+                    "What happened (CONCURRENT_OPERATION): Another Computer command is currently mutating state.",
+                ))
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(!waits_for_lock(
+            &failure("nonzero-exit", DISCONNECTED).failure
+        ));
     }
 
     #[test]

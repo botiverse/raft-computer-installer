@@ -929,6 +929,11 @@ pub async fn acquire_repair(
     version::exact(&manifest.version)?;
     ensure_dir(&cfg.scratch())?;
     let ends = download_deadline();
+    // The package may be here already, for the upgrade this repair replaces:
+    // a connection that cannot download it would fail every repair. The
+    // downloader checks its digest and downloads what does not match, so a
+    // cache that cannot be used only means a download.
+    let _ = crate::prefetch::place_in(cfg, manifest, &cfg.scratch());
     let bytes = download(
         phases,
         CANDIDATE_DOWNLOAD_KEY,
@@ -946,15 +951,26 @@ pub async fn acquire_repair(
     write_durable(&path, &bytes, true)?;
     let sidecar = match &manifest.sidecar {
         Some(release) => {
-            let bytes = download(
-                phases,
-                SIDECAR_DOWNLOAD_KEY,
-                release,
-                &cfg.scratch(),
-                "Raft Computer support file",
-                ends,
-            )
-            .await?;
+            // Only bytes that match this release are reused.
+            let saved = fs::read(cfg.sidecar_dir(&manifest.version)?.join(SIDECAR_NAME))
+                .ok()
+                .filter(|bytes| {
+                    k_carrier::artifact::verify(bytes, release.size, &release.sha256).is_ok()
+                });
+            let bytes = match saved {
+                Some(bytes) => bytes,
+                None => {
+                    download(
+                        phases,
+                        SIDECAR_DOWNLOAD_KEY,
+                        release,
+                        &cfg.scratch(),
+                        "Raft Computer support file",
+                        ends,
+                    )
+                    .await?
+                }
+            };
             write_durable(&directory.path().join(SIDECAR_NAME), &bytes, false)?;
             Some(bytes)
         }

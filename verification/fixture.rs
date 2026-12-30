@@ -96,6 +96,21 @@ fn connected(home: &Path, disconnected: usize) -> std::io::Result<u8> {
     Ok(1)
 }
 
+/// Whether this `start` is refused as the Computer refuses one while another
+/// command's lock is there: once for each byte of `fixture-refused-starts`.
+fn refused(home: &Path) -> std::io::Result<bool> {
+    let path = home.join("fixture-refused-starts");
+    let left = fs::read(&path).map_or(0, |bytes| bytes.len());
+    if left == 0 {
+        return Ok(false);
+    }
+    fs::write(&path, ".".repeat(left - 1))?;
+    eprintln!(
+        "What happened (CONCURRENT_OPERATION): Another Computer command is currently mutating state. Wait a moment and retry."
+    );
+    Ok(true)
+}
+
 fn gate(variable: &str) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = env::var_os(variable) {
         let path = PathBuf::from(path);
@@ -361,7 +376,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 eprintln!("harmless candidate context remains available");
                 return Ok(23);
             }
-            if !home.join("fixture-login").exists() || behavior.start_fail {
+            if !home.join("fixture-login").exists() || behavior.start_fail || refused(&home)? {
                 return Ok(1);
             }
             if exchange(&home, "probe").is_some() {

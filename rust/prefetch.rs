@@ -131,13 +131,18 @@ pub fn store(cfg: &Config, manifest: &Manifest, downloaded: &Path) -> Result<()>
 /// incoming directory is written only under K's lock, which the caller
 /// holds.
 pub fn place(cfg: &Config, manifest: &Manifest) -> Result<bool> {
+    place_in(cfg, manifest, &cfg.k_state.join("incoming"))
+}
+
+/// `place` for a downloader that resumes from `incoming`: a repair's own
+/// (`artifact::acquire_repair`), under the installer gate.
+pub fn place_in(cfg: &Config, manifest: &Manifest, incoming: &Path) -> Result<bool> {
     let Some(cached) = matching(cfg, manifest)? else {
         return Ok(false);
     };
     let (url, _, _) = transfer(manifest);
-    let incoming = cfg.k_state.join("incoming");
-    ensure_dir(&incoming)?;
-    let part = partial_path(&incoming, url);
+    ensure_dir(incoming)?;
+    let part = partial_path(incoming, url);
     // The cache stays for a retry until cleanup finds it installed. The
     // partial file is replaced in one rename, so a failure here leaves K's
     // own partial file as it was.
@@ -148,7 +153,7 @@ pub fn place(cfg: &Config, manifest: &Manifest) -> Result<bool> {
         fs::File::open(&staging)?.sync_all()?;
     }
     fs::rename(&staging, &part)?;
-    sync_dir(&incoming)?;
+    sync_dir(incoming)?;
     Ok(true)
 }
 

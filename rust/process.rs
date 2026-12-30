@@ -122,14 +122,18 @@ pub fn is_client_entry<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> bool {
     })
 }
 
+/// `command_word` of a process whose arguments could not be read.
+pub const UNREADABLE_COMMAND: &str = "arguments unreadable";
+
 /// Which command of the product binary this process runs, for a diagnostic:
 /// its first argument when that is a plain command word, never any other
-/// argument (a path or a name can be private).
+/// argument (a path or a name can be private). `start --foreground` is named
+/// in full: that process is the service itself, not a command that ends.
 pub fn command_word(identity: &Identity) -> String {
     match native::arguments(identity.pid) {
         // The PID may have been reused while reading.
         Ok(Some(argv)) if matches!(matches(identity), Ok(true)) => command_word_of(&argv),
-        _ => "arguments unreadable".into(),
+        _ => UNREADABLE_COMMAND.into(),
     }
 }
 
@@ -137,6 +141,9 @@ fn command_word_of<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> String {
     let Some(argument) = argv.get(1) else {
         return "no command".into();
     };
+    if argument.as_ref() == "start" && argv[2..].iter().any(|a| a.as_ref() == "--foreground") {
+        return "start --foreground".into();
+    }
     argument
         .as_ref()
         .to_str()
@@ -1724,6 +1731,12 @@ mod client_entry_tests {
             command_word_of(&["/x/raft-computer", "__service"]),
             "__service"
         );
+        for foreground in [
+            &["/x/raft-computer", "start", "--foreground"][..],
+            &["/x/raft-computer", "start", "/me", "--foreground"][..],
+        ] {
+            assert_eq!(command_word_of(foreground), "start --foreground");
+        }
         assert_eq!(command_word_of(&["/x/raft-computer"]), "no command");
         for private in ["C:\\Users\\me", "/home/me", "Me", "a b", ""] {
             assert_eq!(

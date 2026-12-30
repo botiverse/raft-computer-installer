@@ -435,7 +435,13 @@ impl Receipt {
             self.keep_request_failure(FailureCode::RecoveryUnresolved);
             self.outcome = Outcome::Unresolved;
             self.exit_code = 3;
-            self.reason = Some("An earlier installation could not be recovered.".into());
+            // This request's own reason follows: it can say what to do.
+            const EARLIER: &str = "An earlier installation could not be recovered.";
+            self.reason = Some(match self.reason.take() {
+                Some(own) if own.contains(crate::settle::HELD_OPEN_TEXT) => own,
+                Some(own) if EARLIER.len() + 1 + own.len() <= 2048 => format!("{EARLIER} {own}"),
+                _ => EARLIER.into(),
+            });
             self.code = Some(FailureCode::RecoveryUnresolved);
         }
     }
@@ -777,7 +783,7 @@ mod receipt_tests {
         assert_eq!(repair.code, Some(FailureCode::RecoveryUnresolved));
         assert_eq!(
             repair.reason.as_deref(),
-            Some("An earlier installation could not be recovered.")
+            Some("An earlier installation could not be recovered. Timed out.")
         );
         assert_eq!(
             repair.detail.get("requestCode").map(String::as_str),

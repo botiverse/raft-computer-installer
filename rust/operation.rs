@@ -124,6 +124,26 @@ fn mark_damage(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// A repair that ended before it changed anything: the next request repairs
+/// too, and starts the service again if this one was going to.
+fn keep_damage(cfg: &Config, running: Option<bool>) -> Result<()> {
+    if running == Some(true) {
+        return write_json(
+            &damage_path(cfg),
+            &serde_json::json!({"formatVersion":1,"requiresRepair":true,"running":true}),
+        );
+    }
+    mark_damage(cfg)
+}
+
+/// What `keep_damage` saved; None when it saved nothing.
+fn damage_running(cfg: &Config) -> Option<bool> {
+    json::<serde_json::Value>(&damage_path(cfg))
+        .ok()?
+        .get("running")?
+        .as_bool()
+}
+
 fn clear_damage(cfg: &Config) -> Result<()> {
     match fs::remove_file(damage_path(cfg)) {
         Ok(()) => sync_dir(&cfg.installer_dir),
@@ -221,6 +241,14 @@ pub(crate) enum Record {
     },
     /// A folder or plan that cannot be read.
     Unreadable,
+}
+
+/// Whether this request's next run repairs from the start: an earlier
+/// installation could not be recovered (`settlement-failed.json`) and no
+/// repair of its own is saved yet.
+pub(crate) fn awaits_repair(cfg: &Config, id: &str) -> bool {
+    exists(&directory(cfg, id).join("settlement-failed.json")).unwrap_or(false)
+        && matches!(exists(&plan_path(cfg, id)), Ok(false))
 }
 
 pub(crate) fn record(cfg: &Config, id: &str) -> Record {
@@ -330,12 +358,55 @@ fn finish(
         result.reason = Some(reason);
     }
     result.detail = plan.detail.clone();
-    result.preserve_unresolved(plan.inherited_unresolved);
+    // A repair is refused (held) or failed only before it stopped or replaced
+    // anything, so this request is settled, and its own reason says why. What
+    // the earlier installation left stays, and the next request repairs it.
+    // Left unresolved, a recovery run would replace that reason, and the next
+    // request would first resume this one instead of repairing.
+    let untouched = matches!(outcome, Outcome::Held | Outcome::Failed);
+    if plan.inherited_unresolved && untouched {
+        keep_damage(cfg, plan.running)?;
+        // This request's own recovery, before the repair, may have stopped the
+        // service and failed to start it again. A repair that ends this early
+        // may know only from the earlier upgrade that the service ran.
+        let ran = plan
+            .running
+            .or_else(|| host::read(cfg).ok().map(|state| state.running));
+        if ran == Some(true)
+            && host::installed_product_processes(cfg).is_ok_and(|found| found.is_empty())
+        {
+            say_not_running(&mut result);
+        }
+    }
+    result.preserve_unresolved(plan.inherited_unresolved && !untouched);
     let result = result.finish(cfg)?;
     if result.outcome != Outcome::Unresolved {
         settle_terminal_metadata(cfg, &result);
     }
     Ok(Reply::receipt(result))
+}
+
+/// Puts that the Computer is down in place of "Nothing was changed.".
+fn say_not_running(result: &mut Receipt) {
+    const UNCHANGED: &str = "Nothing was changed.";
+    const DOWN: &str = "Raft Computer was not running when this finished.";
+    let say = |text: &str, state: &str| {
+        bounded_line(if text.contains(UNCHANGED) {
+            text.replacen(UNCHANGED, state, 1)
+        } else {
+            format!("{text} {state}")
+        })
+    };
+    result.line = say(&result.line, &format!("{DOWN} Run `raft-computer start`."));
+    result.reason = result.reason.as_deref().map(|reason| say(reason, DOWN));
+}
+
+/// Marks that this request could not recover an earlier installation.
+fn save_settlement(path: &std::path::Path, request: &Request) -> Result<()> {
+    // Not `first_run_error`: an older installer may read this record.
+    let mut request = request.clone();
+    request.first_run_error = None;
+    write_json(path, &request)
 }
 
 // A durable terminal result is authoritative. Failure to retire housekeeping
@@ -358,6 +429,7 @@ async fn settle_k(cfg: &Config) -> Result<bool> {
     if let OperationRead::Observed { operation } = FileStore::new(&cfg.k_state).read_operation()
         && operation.outcome.is_none()
     {
+        computer::settle_lost_commands(cfg, &operation.id).await?;
         runner::create(
             cfg.clone(),
             Arc::new(OfflineSource),
@@ -629,15 +701,10 @@ async fn upgrade(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
     let downloads_end = artifact::download_deadline();
     if plan.phase == Phase::Preparing {
         if recovery {
-            return finish(
+            return interrupted(
                 cfg,
                 plan,
-                Outcome::Failed,
-                Some((
-                    FailureCode::InterruptedBeforeStart,
-                    "Installation was interrupted before the upgrade started.".into(),
-                )),
-                "Installation was interrupted before the upgrade started. Run the same install command again.",
+                "Installation was interrupted before the upgrade started.",
             );
         }
         if already_installed(cfg, plan).await? {
@@ -906,16 +973,10 @@ async fn execute_upgrade(
                 }
             }
             _ => {
-                return finish(
+                return interrupted(
                     cfg,
                     plan,
-                    Outcome::Failed,
-                    Some((
-                        FailureCode::InterruptedBeforeStart,
-                        "Installation was interrupted before the upgrade transaction started."
-                            .into(),
-                    )),
-                    "Installation was interrupted before the upgrade transaction started. Run the same install command again.",
+                    "Installation was interrupted before the upgrade transaction started.",
                 )
                 .map(Err);
             }
@@ -976,6 +1037,7 @@ async fn settle_upgrade(
     let Some(outcome) = operation.outcome else {
         return Err(Error::Uncertain(STILL_REQUIRES_RECOVERY.into()));
     };
+    let recovered_lost_command = plan.detail.contains_key("commandQuarantine");
     let outcome = match outcome {
         k_carrier::state::Outcome::Promoted => Outcome::Promoted,
         k_carrier::state::Outcome::RolledBack => Outcome::RolledBack,
@@ -983,7 +1045,14 @@ async fn settle_upgrade(
         k_carrier::state::Outcome::Held => Outcome::Held,
         k_carrier::state::Outcome::Failed => Outcome::Failed,
     };
-    if let Some(reason) = operation.reason {
+    if let Some(mut reason) = operation.reason {
+        // K only knows that the run crashed; say what recovery found.
+        if recovered_lost_command {
+            reason.push_str("; its product start or stop command was lost");
+        }
+        if let Some(error) = plan.detail.get(FIRST_RUN_ERROR) {
+            reason.push_str(&format!("; {error}"));
+        }
         plan.detail.insert("diagnostic".into(), reason);
     }
     if outcome == Outcome::RolledBack
@@ -1083,15 +1152,10 @@ async fn settle_upgrade(
 async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply> {
     if plan.phase == Phase::Preparing {
         if recovery {
-            return finish(
+            return interrupted(
                 cfg,
                 plan,
-                Outcome::Failed,
-                Some((
-                    FailureCode::InterruptedBeforeStart,
-                    "Installation was interrupted before changing installed files.".into(),
-                )),
-                "Installation was interrupted before changing installed files. Run the same install command again.",
+                "Installation was interrupted before changing installed files.",
             );
         }
         let started = Instant::now();
@@ -1164,7 +1228,7 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
         // The K writer lock is held while the old controller and product effects
         // are fenced and the product is stopped. It is reacquired by quarantine.
         let _lock = UpgradeLock::acquire(&cfg.k_state)?;
-        host::fence_controllers_for_repair(cfg).await?;
+        host::fence_controllers(cfg).await?;
         let mut forced = Vec::new();
         if computer::wait_for_repair(cfg).await? {
             // A crashed helper might have left its native CLI child behind.
@@ -1345,6 +1409,29 @@ async fn install(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply>
     Err(invalid("unexpected operation phase"))
 }
 
+/// A run that ended before it recorded a result, found by the recovery run
+/// after it: nothing was changed. Why it ended is the earlier run's error.
+fn interrupted(cfg: &Config, plan: &mut Plan, reason: &str) -> Result<Reply> {
+    if !plan.detail.contains_key("diagnostic") {
+        let earlier = report::read(cfg, &plan.request.id)?
+            .and_then(|mut receipt| receipt.detail.remove("diagnostic"))
+            .or_else(|| plan.detail.get(FIRST_RUN_ERROR).cloned());
+        if let Some(earlier) = earlier {
+            plan.detail.insert("diagnostic".into(), earlier);
+        }
+    }
+    finish(
+        cfg,
+        plan,
+        Outcome::Failed,
+        Some((FailureCode::InterruptedBeforeStart, reason.into())),
+        format!("{reason} Run the same install command again."),
+    )
+}
+
+/// `detail.firstRunError`: `Request::first_run_error`.
+pub const FIRST_RUN_ERROR: &str = "firstRunError";
+
 /// Raised when K returns the operation still open. It names no cause of its
 /// own: K's error, saved as the diagnostic just before, does.
 const STILL_REQUIRES_RECOVERY: &str = "upgrade still requires recovery";
@@ -1505,6 +1592,15 @@ async fn resume(cfg: &Config, plan: &mut Plan, recovery: bool) -> Result<Reply> 
         // lifetimes before rebinding. Explicit repair retains its separate
         // handling for abandoned command records.
         if !(plan.kind == Kind::Repair && matches!(plan.phase, Phase::Ready | Phase::Stopping)) {
+            // A helper that ended without its completion record would fail that
+            // fence for every worker of this request: settle it first.
+            if let Some(path) = computer::settle_lost_commands(cfg, &plan.request.id).await? {
+                plan.detail.insert(
+                    "commandQuarantine".into(),
+                    path.to_string_lossy().into_owned(),
+                );
+                save(cfg, plan)?;
+            }
             runner::fence(cfg).await?;
         }
         host::bind_recovery_caller(cfg, &plan.request.id).await?;
@@ -1742,6 +1838,11 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
             ));
         }
         recovery_attempted = true;
+        if same && let Some(error) = &request.first_run_error {
+            previous
+                .detail
+                .insert(FIRST_RUN_ERROR.into(), error.clone());
+        }
         let resumed = resume(cfg, &mut previous, true).await;
         if matches!(&resumed, Err(Error::Locked(_))) {
             return resumed;
@@ -1758,7 +1859,7 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
             // K may have retained its claim in this worker. The next worker
             // must enter the repair decision, not repeat the same failed
             // recovery and then compete with its own retained claim again.
-            write_json(&settlement, request)?;
+            save_settlement(&settlement, request)?;
             return Ok(Reply::failure(
                 &request.id,
                 3,
@@ -1805,7 +1906,7 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
                 ));
             }
             unresolved = true;
-            write_json(&settlement, request)?;
+            save_settlement(&settlement, request)?;
             if error.is_uncertain() {
                 return Ok(Reply::failure(
                     &request.id,
@@ -2032,13 +2133,21 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
     };
     let mut plan = Plan {
         format_version: 1,
-        request: request.clone(),
+        // Not `first_run_error`: an older installer may read this plan.
+        request: Request {
+            first_run_error: None,
+            ..request.clone()
+        },
         manifest,
         kind,
         phase: Phase::Preparing,
         from_version: from,
         inherited_unresolved: unresolved,
-        running: if unresolved { previous_running } else { None },
+        running: if unresolved {
+            previous_running.or_else(|| damage_running(cfg))
+        } else {
+            None
+        },
         setup_succeeded: false,
         next_step: None,
         detail: BTreeMap::new(),
@@ -2113,6 +2222,7 @@ mod candidate_check_copy_tests {
                 recovery_only: false,
                 waiting_caller: None,
                 escape_failure: None,
+                first_run_error: None,
             };
             let mut result = receipt(
                 &request,
@@ -2138,11 +2248,49 @@ mod candidate_check_copy_tests {
 }
 
 #[cfg(test)]
+mod damage_tests {
+    use super::*;
+
+    /// A repair that failed before it changed anything leaves the next one
+    /// to start a service that an even earlier run had stopped.
+    #[test]
+    fn a_failed_repair_keeps_that_the_service_was_running() {
+        let home = tempfile::tempdir().unwrap();
+        let state_home = home.path().join(".raft");
+        let cfg = Config {
+            user_home: home.path().to_path_buf(),
+            k_state: state_home.join("computer/k"),
+            installer_dir: state_home.join("computer/installer"),
+            state_home,
+            install_dir: home.path().join(".local/bin"),
+            binary: home.path().join(".local/bin/raft-computer"),
+            sidecar: home.path().join(".local/bin/photon_rs_bg.wasm"),
+            hands_origin: "https://hands.build".into(),
+            hands_app: "raft-computer-cli".into(),
+            waiting_caller: None,
+        };
+        assert_eq!(damage_running(&cfg), None);
+        for running in [None, Some(false)] {
+            keep_damage(&cfg, running).unwrap();
+            assert!(exists(&damage_path(&cfg)).unwrap());
+            assert_eq!(damage_running(&cfg), None);
+        }
+        keep_damage(&cfg, Some(true)).unwrap();
+        assert_eq!(damage_running(&cfg), Some(true));
+        // A later mark does not lose it.
+        mark_damage(&cfg).unwrap();
+        assert_eq!(damage_running(&cfg), Some(true));
+        clear_damage(&cfg).unwrap();
+        assert_eq!(damage_running(&cfg), None);
+    }
+}
+
+#[cfg(test)]
 mod earlier_tests {
     use super::*;
 
-    fn refused() -> Receipt {
-        let request = Request {
+    fn supervisor_request() -> Request {
+        Request {
             protocol_version: 1,
             id: "request".into(),
             command: "upgrade".into(),
@@ -2155,7 +2303,12 @@ mod earlier_tests {
             recovery_only: false,
             waiting_caller: None,
             escape_failure: None,
-        };
+            first_run_error: None,
+        }
+    }
+
+    fn refused() -> Receipt {
+        let request = supervisor_request();
         let mut result = receipt(
             &request,
             Some("9.9.9".into()),
@@ -2166,6 +2319,44 @@ mod earlier_tests {
         result.code = Some(FailureCode::ReleaseResolutionFailed);
         result.reason = Some("The requested Raft Computer release could not be resolved.".into());
         result
+    }
+
+    #[test]
+    fn a_repair_that_leaves_the_computer_down_says_so() {
+        let mut result = refused();
+        result.line = "Could not download it. Nothing was changed. Run it again.".into();
+        result.reason = Some("Could not download it. Nothing was changed.".into());
+        say_not_running(&mut result);
+        assert_eq!(
+            result.line,
+            "Could not download it. Raft Computer was not running when this finished. Run `raft-computer start`. Run it again."
+        );
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("Could not download it. Raft Computer was not running when this finished.")
+        );
+        result.line = "The disk is full.".into();
+        result.reason = None;
+        say_not_running(&mut result);
+        assert_eq!(
+            result.line,
+            "The disk is full. Raft Computer was not running when this finished. Run `raft-computer start`."
+        );
+        assert_eq!(result.reason, None);
+    }
+
+    /// A field an older installer does not know would make it call the
+    /// record unreadable.
+    #[test]
+    fn a_settlement_record_does_not_carry_the_first_run_s_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settlement-failed.json");
+        let mut request = supervisor_request();
+        save_settlement(&path, &request).unwrap();
+        let without = fs::read(&path).unwrap();
+        request.first_run_error = Some("first run: ran out of time".into());
+        save_settlement(&path, &request).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), without);
     }
 
     #[test]
@@ -2753,6 +2944,7 @@ mod before_handover_tests {
                 recovery_only: false,
                 waiting_caller: None,
                 escape_failure: None,
+                first_run_error: None,
             };
             let mut result = receipt(
                 &request,
@@ -2963,6 +3155,7 @@ mod already_installed_tests {
                 recovery_only: false,
                 waiting_caller: None,
                 escape_failure: None,
+                first_run_error: None,
             },
             manifest: Manifest {
                 version: target.into(),

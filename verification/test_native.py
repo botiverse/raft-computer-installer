@@ -14,7 +14,7 @@ import time
 import unittest
 import urllib.parse
 
-from harness import DIST, SUFFIX, TARGET, WINDOWS, Machine, ReleaseServer, exchange, sha, wait_for
+from harness import DIST, SUFFIX, TARGET, WINDOWS, Machine, ReleaseServer, exchange, process_table, sha, wait_for
 from test_no_installer_wording import runtime_offenders
 
 def gate_pid(gate):
@@ -1043,8 +1043,9 @@ class InstallerContract(unittest.TestCase):
         old_binary = machine.binary.read_bytes()
         (machine.k / "operation.json").write_text("broken")
         self.server.wrong_hash.add("1.1.0")
-        failed = machine.json(["repair", "--version", "1.1.0"], expected=3)
-        self.assertEqual(failed["receipt"]["outcome"], "unresolved")
+        failed = machine.json(["repair", "--version", "1.1.0"], expected=1)
+        self.assertEqual(failed["receipt"]["outcome"], "failed")
+        self.assertTrue(failed["receipt"]["detail"]["diagnostic"])
         self.assertEqual(machine.binary.read_bytes(), old_binary)
         self.assertEqual(machine.live(), before)
         self.assertFalse((machine.state / "quarantine").exists())
@@ -1077,6 +1078,73 @@ class InstallerContract(unittest.TestCase):
         machine.json(["repair", "--version", "1.1.0"])
         self.assertEqual(machine.live()["version"], "1.1.0")
 
+    def test_a_refused_repair_says_why_and_the_next_request_repairs(self):
+        # An earlier installation is unfinished, so every request is a repair,
+        # and something refuses it before anything is stopped (here a Raft
+        # Desktop registration this version does not know). It used to report
+        # only "An earlier installation could not be recovered" each time.
+        machine = self.machine()
+        machine.json(["install", "--version", "1.0.0"])
+        before = machine.login_start()
+        owner = machine.home / "computer/host-lifecycle-owner.json"
+        owner.write_text('{"formatVersion":99}')
+        healthy = machine.json(["upgrade", "--version", "1.1.0"], expected=2)
+        (machine.k / "operation.json").write_text("broken")
+        for _ in range(2):
+            refused = machine.json(["upgrade", "--version", "1.1.0"], expected=2)
+            self.assert_failure_contract(refused)
+            self.assertEqual(refused["code"], "installation_held")
+            self.assertEqual(refused["receipt"]["outcome"], "held")
+            self.assertEqual(refused["reason"], healthy["reason"])
+            self.assertIn("Update Computer from Raft Desktop", refused["reason"])
+            self.assertEqual(machine.live(), before)
+            machine.json(["status"], expected=3)
+        owner.unlink()
+        repaired = machine.json(["upgrade", "--version", "1.1.0"])
+        self.assertEqual(repaired["receipt"]["outcome"], "repaired")
+        self.assertEqual(machine.live()["version"], "1.1.0")
+
+    def test_a_repair_that_cannot_download_says_so_and_uses_a_package_already_here(self):
+        # The next request repairs from the start, and a package fetched ahead
+        # of the upgrade is used: the connection that fails is not needed.
+        machine = self.machine()
+        machine.json(["install", "--version", "1.0.0"])
+        before = machine.login_start()
+        (machine.k / "operation.json").write_text("broken")
+        self.server.download_redirect = True
+        self.addCleanup(setattr, self.server, "download_redirect", False)
+        for _ in range(2):
+            failed = machine.json(["upgrade", "--version", "1.1.0"], expected=1)
+            self.assert_failure_contract(failed)
+            self.assertEqual(failed["code"], "download_failed")
+            self.assertNotIn("An earlier installation could not be recovered", failed["reason"])
+            self.assertTrue(failed["receipt"]["detail"]["diagnostic"])
+            self.assertEqual(machine.live(), before)
+        package = self.server.releases["1.1.0"]
+        ahead = machine.state / "prefetch/1.1.0" / hashlib.sha256(package).hexdigest()
+        ahead.parent.mkdir(parents=True)
+        ahead.write_bytes(package)
+        support = machine.state / "sidecars/1.1.0/photon_rs_bg.wasm"
+        support.parent.mkdir(parents=True, exist_ok=True)
+        support.write_bytes(self.server.sidecar)
+        repaired = machine.json(["upgrade", "--version", "1.1.0"])
+        self.assertEqual(repaired["receipt"]["outcome"], "repaired")
+        self.assertEqual(machine.live()["version"], "1.1.0")
+
+    def leave_settlement(self, machine, command, version):
+        # What a request leaves when it could not recover an earlier
+        # installation; returns the environment that continues it.
+        (machine.k / "operation.json").write_text("broken")
+        ident = "settlement-retry"
+        operation = machine.state / "operations" / hashlib.sha256(ident.encode()).hexdigest()
+        operation.mkdir(parents=True)
+        (operation / "settlement-failed.json").write_text(json.dumps({
+            "protocolVersion": 1, "id": ident, "command": command, "version": version,
+            "channel": None, "yes": True, "allowDowngrade": False, "presence": "unattended",
+            "approvedBy": "unattended invocation", "recoveryOnly": False,
+        }))
+        return {"RAFT_COMPUTER_OPERATION_ID": ident}
+
     def test_refusal_after_this_requests_own_recovery_attempt_stays_unresolved(self):
         # The supervisor's next worker after a failed settlement (its
         # settlement record exists) has already attempted recovery: a refusal
@@ -1084,17 +1152,8 @@ class InstallerContract(unittest.TestCase):
         machine = self.machine()
         machine.json(["install", "--version", "1.1.0"])
         before = machine.login_start()
-        (machine.k / "operation.json").write_text("broken")
-        ident = "settlement-retry"
-        operation = machine.state / "operations" / hashlib.sha256(ident.encode()).hexdigest()
-        operation.mkdir(parents=True)
-        (operation / "settlement-failed.json").write_text(json.dumps({
-            "protocolVersion": 1, "id": ident, "command": "upgrade", "version": "9.9.9",
-            "channel": None, "yes": True, "allowDowngrade": False, "presence": "unattended",
-            "approvedBy": "unattended invocation", "recoveryOnly": False,
-        }))
-        result = machine.json(["upgrade", "--version", "9.9.9"], expected=3,
-            extra={"RAFT_COMPUTER_OPERATION_ID": ident})
+        extra = self.leave_settlement(machine, "upgrade", "9.9.9")
+        result = machine.json(["upgrade", "--version", "9.9.9"], expected=3, extra=extra)
         self.assert_failure_contract(result)
         self.assertEqual(result["code"], "recovery_unresolved")
         self.assertEqual(result["receipt"]["outcome"], "unresolved")
@@ -1557,24 +1616,29 @@ class InstallerContract(unittest.TestCase):
         # The native installer is an internal detail. When an operation stops
         # part-way (exit 3), the entry script must resume it itself, once, in a
         # fresh process, so the user is never told to run the binary.
-        class FailOnce(set):
+        # The release cannot be resolved for the first process's three runs.
+        class Missing(dict):
+            left = 3
             def __contains__(self, version):
-                if set.__contains__(self, version):
-                    self.discard(version)
-                    return True
-                return False
+                if version == "1.1.0" and self.left:
+                    self.left -= 1
+                    return False
+                return dict.__contains__(self, version)
         machine = self.machine()
         machine.json(["install", "--version", "1.0.0"])
         machine.login_start()
-        (machine.k / "operation.json").write_text("broken")
+        extra = self.leave_settlement(machine, "repair", "1.1.0")
         # Stop the service first: a repair that succeeds must not restart a
         # service the user stopped, so the entry script's retry never spawns a
         # long-lived child under the harness's captured pipes (on Windows that
         # child would inherit them and the capture would never return).
         machine.product(["stop"])
         manifests_before = sum(1 for path in self.server.requests if "1.1.0" in path)
-        self.server.wrong_hash = FailOnce({"1.1.0"})
-        result = machine.run(["repair", "--version", "1.1.0"], bootstrap=True)
+        releases = self.server.releases
+        self.addCleanup(setattr, self.server, "releases", releases)
+        self.server.releases = Missing(releases)
+        result = machine.run(["repair", "--version", "1.1.0"], bootstrap=True, extra=extra)
+        self.assertEqual(self.server.releases.left, 0)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(machine.self_version(), "1.1.0")
         self.assertIsNone(machine.live())
@@ -1588,11 +1652,9 @@ class InstallerContract(unittest.TestCase):
         machine = self.machine()
         machine.json(["install", "--version", "1.0.0"])
         machine.login_start()
-        (machine.k / "operation.json").write_text("broken")
+        extra = self.leave_settlement(machine, "repair", "9.9.9")
         machine.product(["stop"])
-        self.server.wrong_hash.add("1.1.0")
-        self.addCleanup(self.server.wrong_hash.clear)
-        result = machine.run(["repair", "--version", "1.1.0"], bootstrap=True)
+        result = machine.run(["repair", "--version", "9.9.9"], bootstrap=True, extra=extra)
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertNotIn("installer", (result.stdout + result.stderr).lower())
         self.assertEqual(machine.self_version(), "1.0.0")
@@ -2199,6 +2261,109 @@ class InstallerContract(unittest.TestCase):
                     if parent.poll() is None:
                         parent.kill()
                         parent.communicate(timeout=10)
+
+    def test_an_upgrade_whose_stop_helper_is_lost_recovers_by_itself(self):
+        # The helper that runs `raft-computer stop` ends without its completion
+        # record (#proj-raft-computer:#280). `stop` outlives it (it could still
+        # stop a restarted service), or has already stopped the service, or the
+        # first run is lost with the helper and leaves no receipt of its own.
+        for finished, worker_lost in ((False, False), (True, False), (False, True)):
+            with self.subTest(stop_finished=finished, worker_lost=worker_lost):
+                machine = self.machine()
+                machine.json(["install", "--version", "1.0.0"])
+                machine.product(["login"])
+                subprocess.run([str(machine.binary), "start"], check=True, timeout=20,
+                    env=machine.env({"RCI_FIXTURE_INSTALLER": str(self.server.installer)}))
+                before = wait_for(machine.live)
+                gate = machine.home / "stop.gate"
+                exchange(machine.home, "upgrade", id="lost-helper", env={"RCI_FIXTURE_STOP_GATE": str(gate)})
+                wait_for(gate.exists, timeout=40)
+                stop = json.loads(gate.read_text())["pid"]
+                record, = (machine.state / "commands").glob("*.json")
+                helper = json.loads(record.read_text())["helper"]["pid"]
+                self.assertNotIn(helper, (stop, os.getpid(), 0, 1))
+                if finished:
+                    # Its service is gone before the helper is, and the helper
+                    # is still waiting for `stop`, which waits at the gate.
+                    exchange(machine.home, "stop")
+                    wait_for(lambda: machine.live() is None)
+                killed = [helper]
+                if worker_lost:
+                    # The worker first: it would answer for a lost helper.
+                    killed.insert(0, json.loads((machine.state / "gate/upgrade.lock").read_text())["pid"])
+                    # And a controller that was killed while it wrote its record.
+                    ended = subprocess.Popen([sys.executable, "-c", ""])
+                    ended.wait()
+                    (machine.k / "controllers" / f"{ended.pid}-empty.json").touch()
+                # The lost command's lock stays behind and refuses `start`.
+                refused = machine.home / "fixture-refused-starts"
+                refused.write_text("..")
+                for pid in killed:
+                    if WINDOWS:
+                        subprocess.run(["taskkill", "/PID", str(pid), "/F"], check=True, capture_output=True)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                # Recovery ends the lost `stop`, then runs its own, which finds
+                # the gate open.
+                wait_for(lambda: stop not in {pid for pid, _ in process_table()}, timeout=30)
+                gate.with_suffix(".release").touch()
+                path = machine.state / "receipts" / (sha(b"lost-helper") + ".json")
+                def outcome():
+                    receipt = json.loads(path.read_text()) if path.exists() else {}
+                    return receipt if receipt.get("exitCode", 3) != 3 else None
+                receipt = wait_for(outcome, timeout=60)
+                self.assertEqual(receipt["outcome"], "rolled-back")
+                self.assertEqual(refused.read_text(), "")
+                diagnostic = receipt["detail"]["diagnostic"]
+                self.assertIn("command was lost", diagnostic)
+                self.assertEqual("; first run: ended without an answer (" in diagnostic, worker_lost, diagnostic)
+                live = wait_for(machine.live)
+                self.assertEqual(live["version"], "1.0.0")
+                self.assertNotEqual(live["generation"], before["generation"])
+                self.assertIn("commands-", receipt["detail"]["commandQuarantine"])
+                self.assertEqual(list((machine.state / "commands").glob("*.json")), [])
+                self.assertEqual(machine.json(["upgrade", "--version", "1.1.0"])["receipt"]["outcome"], "promoted")
+                self.assertEqual(machine.live()["version"], "1.1.0")
+
+    def test_a_repair_that_leaves_the_computer_down_says_so(self):
+        # The recovery of the same request stopped the Computer and could not
+        # start it again; then the repair's download fails.
+        machine = self.machine()
+        machine.json(["install", "--version", "1.0.0"])
+        machine.product(["login"])
+        subprocess.run([str(machine.binary), "start"], check=True, timeout=20,
+            env=machine.env({"RCI_FIXTURE_INSTALLER": str(self.server.installer)}))
+        wait_for(machine.live)
+        gate = machine.home / "stop.gate"
+        exchange(machine.home, "upgrade", id="left-down", env={"RCI_FIXTURE_STOP_GATE": str(gate)})
+        wait_for(gate.exists, timeout=40)
+        record, = (machine.state / "commands").glob("*.json")
+        helper = json.loads(record.read_text())["helper"]["pid"]
+        self.assertNotIn(helper, (os.getpid(), 0, 1))
+        (machine.home / "fixture-login").unlink()  # `start` fails from here on
+        if WINDOWS:
+            subprocess.run(["taskkill", "/PID", str(helper), "/F"], check=True, capture_output=True)
+        else:
+            os.kill(helper, signal.SIGKILL)
+        gate.with_suffix(".release").touch()
+        path = machine.state / "receipts" / (sha(b"left-down") + ".json")
+        wait_for(lambda: path.exists() and machine.live() is None, timeout=60)
+        # Without what the first request downloaded: the repair would use it.
+        for ahead in ("prefetch", "sidecars/1.1.0"):
+            shutil.rmtree(machine.state / ahead, ignore_errors=True)
+        self.server.download_redirect = True
+        self.addCleanup(setattr, self.server, "download_redirect", False)
+        # Busy (exit 2) until the first request has given up.
+        def answered():
+            result = machine.run(["upgrade", "--version", "1.1.0", "--json"])
+            return json.loads(result.stdout) if result.returncode != 2 else None
+        failed = wait_for(answered, timeout=90)
+        self.assertEqual(failed["code"], "download_failed", failed)
+        for text in (failed["reason"], failed["line"]):
+            self.assertIn("Raft Computer was not running when this finished.", text)
+            self.assertNotIn("Nothing was changed", text)
+        self.assertIn("Run `raft-computer start`.", failed["line"])
+        self.assertIsNone(machine.live())
 
     def test_attended_install_does_not_login_start_or_print_a_setup_hint(self):
         machine = self.machine()
