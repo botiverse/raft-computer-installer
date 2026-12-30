@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{fs, path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -654,6 +654,60 @@ async fn wait_ready(
     }
 }
 
+/// How long after the `start` action began another `start` command may begin.
+/// One connection attempt of the product may hang for 30 s, as long as its
+/// `start` command waits, so a single command can miss a network that answers
+/// the next attempt; this gives three on a machine that is not slow.
+/// K ends the action after 120 s (runner.rs `controller`), and a command must
+/// end by itself before that: `computer::lifecycle` kills it after 45 s, and
+/// a killed one leaves the product's lock behind for up to a minute, which
+/// refuses the `stop` and `start` of the rollback.
+const CONNECT_REPEAT_WINDOW: Duration = Duration::from_secs(65);
+
+/// The product's `start` gave up while its service runs this version and only
+/// the connection to the server is missing. Its message names the reason for
+/// each server since 1.25.2; any other reason is a fault of this version.
+fn waits_for_connection(failure: &computer::LifecycleFailure) -> bool {
+    const FAULTS: [&str; 4] = [
+        "runner-absent",
+        "runner-unattested",
+        "runner-version-mismatch",
+        "runner-not-managed",
+    ];
+    failure.kind == "nonzero-exit"
+        // What was cut off may name a fault.
+        && !failure.stderr_truncated
+        && failure.stderr_tail.contains("runner-disconnected")
+        && !FAULTS
+            .iter()
+            .any(|reason| failure.stderr_tail.contains(reason))
+}
+
+/// Runs `attempt` (one `start`), and again while only the connection is
+/// missing, as long as one may begin before `last_begin`. `start` on a
+/// running service starts nothing: it waits for the service that is there.
+/// Not connecting in time stays a failure: a version that cannot connect
+/// could not be repaired remotely.
+async fn start_until_connected<T, F>(
+    last_begin: Instant,
+    mut attempt: impl FnMut() -> F,
+) -> std::result::Result<T, ProductStartError>
+where
+    F: Future<Output = std::result::Result<T, ProductStartError>>,
+{
+    loop {
+        let failure = match attempt().await {
+            Err(failure) if waits_for_connection(&failure.failure) => failure,
+            result => return result,
+        };
+        let next = Instant::now() + Duration::from_secs(1);
+        if next > last_begin {
+            return Err(failure);
+        }
+        sleep_until(next).await;
+    }
+}
+
 pub async fn start_product(
     cfg: &Config,
     unit: Option<&crate::systemd::ServiceUnit>,
@@ -775,6 +829,7 @@ pub fn latest_start_failure_diagnostic(cfg: &Config, operation_id: &str) -> Resu
 }
 
 async fn start(cfg: &Config, slot: Slot) -> Result<()> {
+    let began = Instant::now();
     let mut record = read(cfg)?;
     let expected = FileStore::new(&cfg.k_state)
         .version(slot)?
@@ -792,11 +847,19 @@ async fn start(cfg: &Config, slot: Slot) -> Result<()> {
         require_no_product(cfg, "product became active before publication")?;
         publish(cfg, slot)?;
         let evidence = if record.running {
-            match start_product_attempt(
-                cfg,
-                record.service_unit.as_ref(),
-                record.host_supervisor.as_ref(),
-            )
+            // The restored version is not waited for: the recovery workers
+            // already start it up to three times.
+            let last_begin = match slot {
+                Slot::Experiment => began + CONNECT_REPEAT_WINDOW,
+                Slot::Stable => began,
+            };
+            match start_until_connected(last_begin, || {
+                start_product_attempt(
+                    cfg,
+                    record.service_unit.as_ref(),
+                    record.host_supervisor.as_ref(),
+                )
+            })
             .await
             {
                 Ok(evidence) => evidence,
@@ -963,6 +1026,117 @@ pub async fn serve(cfg: &Config) -> Result<u8> {
     output.write_all(&bytes).await?;
     output.flush().await?;
     Ok(code)
+}
+
+#[cfg(test)]
+mod connect_wait_tests {
+    use super::*;
+
+    const DISCONNECTED: &str = "Timed out waiting for s1 to start. Not ready: runner-disconnected (pid 7 is running this version but not connected to the server).";
+
+    fn failure(kind: &str, stderr: &str) -> ProductStartError {
+        ProductStartError {
+            error: invalid("product start failed"),
+            failure: computer::LifecycleFailure {
+                kind: kind.into(),
+                argv: vec!["start".into()],
+                exit_code: Some(1),
+                stderr_tail: stderr.into(),
+                stderr_truncated: false,
+            },
+        }
+    }
+
+    /// Runs attempts that each take the given time and fail with the given
+    /// failure, `None` being one that succeeds. Returns when each began.
+    async fn run(
+        attempts: Vec<(u64, Option<(&'static str, &'static str)>)>,
+    ) -> (std::result::Result<(), ProductStartError>, Vec<Duration>) {
+        let started = Instant::now();
+        let mut begun = Vec::new();
+        let result = start_until_connected(started + CONNECT_REPEAT_WINDOW, || {
+            let (seconds, outcome) = attempts[begun.len().min(attempts.len() - 1)];
+            begun.push(started.elapsed());
+            async move {
+                sleep(Duration::from_secs(seconds)).await;
+                outcome.map_or(Ok(()), |(kind, stderr)| Err(failure(kind, stderr)))
+            }
+        })
+        .await;
+        (result, begun)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_made_by_a_later_attempt_is_a_successful_start() {
+        let waiting = Some(("nonzero-exit", DISCONNECTED));
+        // The first connection attempt hung for its whole 30 s.
+        let (result, begun) = run(vec![(31, waiting), (2, None)]).await;
+        assert!(result.is_ok());
+        assert_eq!(begun.len(), 2);
+        // So did the second.
+        let (result, begun) = run(vec![(31, waiting), (31, waiting), (20, None)]).await;
+        assert!(result.is_ok());
+        assert_eq!(begun.len(), 3);
+    }
+
+    /// A command killed by the installer leaves the product's lock behind,
+    /// and the rollback is refused: whatever a command takes, its full 45 s
+    /// and the 5 s to end it fit in the 120 s of the action.
+    #[tokio::test(start_paused = true)]
+    async fn no_attempt_begins_that_the_action_s_limit_could_cut_short() {
+        for seconds in 0..=45 {
+            let (result, begun) = run(vec![(seconds, Some(("nonzero-exit", DISCONNECTED)))]).await;
+            let failure = result.unwrap_err().failure;
+            assert!(waits_for_connection(&failure), "{seconds}: {failure:?}");
+            assert!(begun.len() > 1, "{seconds}");
+            let latest_end = *begun.last().unwrap() + Duration::from_secs(45 + 5);
+            assert!(
+                latest_end < Duration::from_secs(120),
+                "{seconds}: {begun:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_other_failure_is_final_at_once() {
+        for (kind, stderr) in [
+            (
+                "nonzero-exit",
+                "Not ready: runner-absent (no runner process is alive).",
+            ),
+            (
+                "nonzero-exit",
+                "Not ready: s1: runner-disconnected (pid 7); s2: runner-version-mismatch (pid 8).",
+            ),
+            ("nonzero-exit", "s1 refused to start on its configuration"),
+            ("nonzero-exit", ""),
+            ("command-error", ""),
+            ("readiness-timeout", ""),
+        ] {
+            let (result, begun) = run(vec![(3, Some((kind, stderr)))]).await;
+            assert_eq!(result.unwrap_err().failure.stderr_tail, stderr);
+            assert_eq!(begun.len(), 1, "{kind} {stderr}");
+        }
+        // A service that breaks while it is waited for.
+        let (result, begun) = run(vec![
+            (31, Some(("nonzero-exit", DISCONNECTED))),
+            (3, Some(("nonzero-exit", "Not ready: runner-absent"))),
+        ])
+        .await;
+        assert_eq!(
+            result.unwrap_err().failure.stderr_tail,
+            "Not ready: runner-absent"
+        );
+        assert_eq!(begun.len(), 2);
+    }
+
+    #[test]
+    fn a_reason_that_was_cut_off_is_not_waited_for() {
+        let mut cut = failure("nonzero-exit", DISCONNECTED).failure;
+        assert!(waits_for_connection(&cut));
+        cut.stderr_truncated = true;
+        assert!(!waits_for_connection(&cut));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

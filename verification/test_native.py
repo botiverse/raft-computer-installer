@@ -308,6 +308,21 @@ class InstallerContract(unittest.TestCase):
             self.assertEqual(diagnostic_path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(machine.live()["version"], "1.0.38")
 
+    def test_candidate_that_connects_late_is_promoted(self):
+        self.server.publish("1.0.38")
+        self.server.publish("1.0.39", startDisconnected=2)
+        machine = self.machine()
+        machine.json(["install", "--version", "1.0.38"])
+        machine.login_start()
+
+        result = machine.run(["upgrade", "--version", "1.0.39", "--json"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        receipt = json.loads(result.stdout)["receipt"]
+        self.assertEqual(receipt["outcome"], "promoted")
+        self.assertNotIn("startFailureDiagnostic", receipt["detail"])
+        self.assertEqual((machine.home / "fixture-disconnected-starts").read_text(), "...")
+        self.assertEqual(machine.live()["version"], "1.0.39")
+
     def test_unwritable_diagnostic_surface_does_not_block_rollback(self):
         self.server.publish("1.0.38")
         self.server.publish("1.0.39", startDiagnostic=True)

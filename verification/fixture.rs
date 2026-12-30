@@ -37,6 +37,10 @@ struct Behavior {
     start_fail: bool,
     #[serde(default, rename = "startDiagnostic")]
     start_diagnostic: bool,
+    /// This many `start` commands leave the service running and give up
+    /// because it is not connected, as the Computer's does.
+    #[serde(default)]
+    start_disconnected: usize,
     #[serde(default)]
     stop_broken: bool,
     #[serde(default)]
@@ -72,6 +76,24 @@ fn exchange(home: &Path, action: &str) -> Option<Value> {
         .ok()?;
     let reply: Value = serde_json::from_str(&line).ok()?;
     (reply["generation"] == state.generation).then_some(reply)
+}
+
+/// The exit code of a `start` whose service runs: 1 for the first
+/// `disconnected` commands, each counted in the home directory.
+fn connected(home: &Path, disconnected: usize) -> std::io::Result<u8> {
+    if disconnected == 0 {
+        return Ok(0);
+    }
+    let path = home.join("fixture-disconnected-starts");
+    let starts = fs::read(&path).map_or(0, |bytes| bytes.len()) + 1;
+    fs::write(&path, ".".repeat(starts))?;
+    if starts > disconnected {
+        return Ok(0);
+    }
+    eprintln!(
+        "Timed out waiting for fixture to start. Not ready: runner-disconnected (pid 7 is running this version but not connected to the server)."
+    );
+    Ok(1)
 }
 
 fn gate(variable: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -343,7 +365,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 return Ok(1);
             }
             if exchange(&home, "probe").is_some() {
-                return Ok(0);
+                return Ok(connected(&home, behavior.start_disconnected)?);
             }
             let mut command = Command::new(env::current_exe()?);
             command
@@ -369,6 +391,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+            return Ok(connected(&home, behavior.start_disconnected)?);
         }
         Some("stop") => {
             gate("RCI_FIXTURE_STOP_GATE")?;
