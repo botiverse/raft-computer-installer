@@ -7,7 +7,7 @@ use crate::{
     diagnostic,
     failure::{self, DISK_FULL_REASON},
     host, prefetch,
-    presence::{Interaction, Presence},
+    presence::{ANSWER_LIMIT, Answer, Interaction, Presence},
     report::{self, FailureCode, Outcome, Receipt},
     request::{Reply, Request},
     runner, shell_path,
@@ -366,17 +366,7 @@ fn finish(
     let untouched = matches!(outcome, Outcome::Held | Outcome::Failed);
     if plan.inherited_unresolved && untouched {
         keep_damage(cfg, plan.running)?;
-        // This request's own recovery, before the repair, may have stopped the
-        // service and failed to start it again. A repair that ends this early
-        // may know only from the earlier upgrade that the service ran.
-        let ran = plan
-            .running
-            .or_else(|| host::read(cfg).ok().map(|state| state.running));
-        if ran == Some(true)
-            && host::installed_product_processes(cfg).is_ok_and(|found| found.is_empty())
-        {
-            say_not_running(&mut result);
-        }
+        say_if_left_down(cfg, plan.running, &mut result);
     }
     result.preserve_unresolved(plan.inherited_unresolved && !untouched);
     let result = result.finish(cfg)?;
@@ -384,6 +374,18 @@ fn finish(
         settle_terminal_metadata(cfg, &result);
     }
     Ok(Reply::receipt(result))
+}
+
+/// This request's own recovery may have stopped the service and failed to
+/// start it again. A request that ends before its own operation may know only
+/// from the earlier one (`running`) that the service ran.
+fn say_if_left_down(cfg: &Config, running: Option<bool>, result: &mut Receipt) {
+    let ran = running.or_else(|| host::read(cfg).ok().map(|state| state.running));
+    if ran == Some(true)
+        && host::installed_product_processes(cfg).is_ok_and(|found| found.is_empty())
+    {
+        say_not_running(result);
+    }
 }
 
 /// Puts that the Computer is down in place of "Nothing was changed.".
@@ -1725,6 +1727,25 @@ impl Earlier {
     }
 }
 
+/// Reason and line for a consent question nobody answered. The line does not
+/// name a whole command: only the user's own has the options they chose, and a
+/// pasted `irm ... | iex` has no place to add `--yes`. It does not say that
+/// nothing changed either: this run may have recovered an earlier installation.
+fn unanswered_copy(target: &str) -> (String, String) {
+    let minutes = ANSWER_LIMIT.as_secs() / 60;
+    let setting = if cfg!(windows) {
+        "$env:RAFT_COMPUTER_NON_INTERACTIVE = '1'"
+    } else {
+        "export RAFT_COMPUTER_NON_INTERACTIVE=1"
+    };
+    (
+        format!("Nobody answered the install question within {minutes} minutes."),
+        format!(
+            "Nobody answered the install question within {minutes} minutes, so Raft Computer {target} was not installed. Run the same install command again and answer y. To install without the question, run `{setting}` first."
+        ),
+    )
+}
+
 fn reject(
     cfg: &Config,
     request: &Request,
@@ -2104,22 +2125,28 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
         } else {
             format!("Install {} on this machine?", manifest.version)
         };
-        if !interaction.ask(&question)? {
-            return reject(
-                cfg,
-                request,
-                Some(manifest.version),
-                from,
-                Earlier {
-                    unresolved,
-                    recovery_attempted,
-                },
-                (
-                    FailureCode::InstallationDeclined,
-                    "The installation was declined.".into(),
-                ),
-                "Installation declined.",
-            );
+        let refused = match interaction.ask(&question)? {
+            Answer::Yes => None,
+            Answer::No => Some((
+                "The installation was declined.".to_owned(),
+                "Installation declined.".to_owned(),
+            )),
+            Answer::Missing => Some(unanswered_copy(&manifest.version)),
+        };
+        if let Some((reason, line)) = refused {
+            let mut result = receipt(request, Some(manifest.version), from, Outcome::Held, line);
+            result.code = Some(FailureCode::InstallationDeclined);
+            result.reason = Some(reason);
+            // Final even after a recovery attempt: exit 3 would start the
+            // next worker, which would only ask the same question again.
+            result.refuse_by_answer(unresolved);
+            // Without a recovery of its own, this run stopped nothing: the user
+            // may have stopped the Computer long before it.
+            if unresolved && recovery_attempted {
+                let running = previous_running.or_else(|| damage_running(cfg));
+                say_if_left_down(cfg, running, &mut result);
+            }
+            return Ok(Reply::receipt(result.finish(cfg)?));
         }
     }
     let kind = if broken {

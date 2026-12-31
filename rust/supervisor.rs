@@ -3,6 +3,7 @@
 use crate::{
     Error, Result,
     config::Config,
+    presence::{ANSWER_LIMIT, Presence},
     report::FailureCode,
     request::{FIRST_RUN_ERROR_LIMIT, Reply, Request},
 };
@@ -25,11 +26,17 @@ pub const FIRST_ATTEMPT_BUDGET: Duration = Duration::from_secs(1200);
 /// Each recovery worker's deadline.
 pub const RECOVERY_ATTEMPT_BUDGET: Duration = Duration::from_secs(360);
 
+/// The first worker and two recovery workers.
+const ATTEMPTS: usize = 3;
+
 /// `repairs`: this run repairs what an earlier installation left, so it does
 /// a first run's work (downloads and the first check). It gets what the runs
 /// before it left of the first run's time, never less than a recovery's.
-fn attempt_budget(attempt: usize, repairs: bool, elapsed: Duration) -> Duration {
-    if attempt == 0 {
+///
+/// A worker that may ask for consent gets the time the question may take on
+/// top, so a late yes leaves the work as much time as an early one.
+fn attempt_budget(attempt: usize, repairs: bool, elapsed: Duration, request: &Request) -> Duration {
+    let work = if attempt == 0 {
         FIRST_ATTEMPT_BUDGET
     } else if repairs {
         FIRST_ATTEMPT_BUDGET
@@ -37,7 +44,20 @@ fn attempt_budget(attempt: usize, repairs: bool, elapsed: Duration) -> Duration 
             .max(RECOVERY_ATTEMPT_BUDGET)
     } else {
         RECOVERY_ATTEMPT_BUDGET
+    };
+    if request.presence == Presence::Attended && !request.yes {
+        work + ANSWER_LIMIT
+    } else {
+        work
     }
+}
+
+/// The longest every worker of one request may take together. A run that
+/// repairs only gets time an earlier one left, so it does not add to this.
+pub fn total_budget(request: &Request) -> Duration {
+    (0..ATTEMPTS)
+        .map(|attempt| attempt_budget(attempt, false, Duration::ZERO, request))
+        .sum()
 }
 
 pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
@@ -78,7 +98,7 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
     // reported.
     let mut first_run_error = None;
     let started = std::time::Instant::now();
-    for attempt in 0..3 {
+    for attempt in 0..ATTEMPTS {
         // Verify every execution, including retries of the retained copy.
         if sha256(&fs::read(&executable)?) != digest {
             return Err(invalid("supervisor executable identity changed"));
@@ -104,7 +124,7 @@ pub async fn run(cfg: &Config, request: &Request) -> Result<Reply> {
         // The first operation includes preparation and artifact transfer.
         // Recovery receives a shorter, independent deadline.
         let repairs = crate::operation::awaits_repair(cfg, &request.id);
-        let budget = attempt_budget(attempt, repairs, started.elapsed());
+        let budget = attempt_budget(attempt, repairs, started.elapsed(), request);
         let result = timeout(budget, async {
             input.write_all(&serde_json::to_vec(&next)?).await?;
             input.shutdown().await?;
@@ -302,13 +322,68 @@ fn persist_durable_installer(cfg: &Config, bytes: &[u8]) -> Result<()> {
 mod budget_tests {
     use super::*;
 
+    fn request(presence: Presence, yes: bool) -> Request {
+        Request {
+            protocol_version: 1,
+            id: "budget".into(),
+            command: "install".into(),
+            version: None,
+            channel: None,
+            yes,
+            allow_downgrade: false,
+            presence,
+            approved_by: "terminal operator".into(),
+            recovery_only: false,
+            waiting_caller: None,
+            escape_failure: None,
+            first_run_error: None,
+        }
+    }
+
     #[test]
     fn a_run_that_repairs_gets_the_time_the_first_run_left() {
         let secs = Duration::from_secs;
-        assert_eq!(attempt_budget(0, false, secs(0)), FIRST_ATTEMPT_BUDGET);
-        assert_eq!(attempt_budget(1, true, secs(50)), secs(1150));
-        assert_eq!(attempt_budget(1, true, secs(1200)), RECOVERY_ATTEMPT_BUDGET);
-        assert_eq!(attempt_budget(1, false, secs(50)), RECOVERY_ATTEMPT_BUDGET);
+        let quiet = request(Presence::Unattended, false);
+        let budget = |attempt, repairs, elapsed| attempt_budget(attempt, repairs, elapsed, &quiet);
+        assert_eq!(budget(0, false, secs(0)), FIRST_ATTEMPT_BUDGET);
+        assert_eq!(budget(1, true, secs(50)), secs(1150));
+        assert_eq!(budget(1, true, secs(1200)), RECOVERY_ATTEMPT_BUDGET);
+        assert_eq!(budget(1, false, secs(50)), RECOVERY_ATTEMPT_BUDGET);
+    }
+
+    #[test]
+    fn a_worker_that_may_ask_gets_the_time_the_question_takes() {
+        let elapsed = Duration::from_secs(50);
+        for attempt in 0..ATTEMPTS {
+            for repairs in [false, true] {
+                let budget = |presence, yes| {
+                    attempt_budget(attempt, repairs, elapsed, &request(presence, yes))
+                };
+                let agreed = budget(Presence::Attended, true);
+                assert_eq!(budget(Presence::Unattended, false), agreed);
+                assert_eq!(budget(Presence::Attended, false), agreed + ANSWER_LIMIT);
+            }
+        }
+    }
+
+    #[test]
+    fn runs_that_repair_stay_within_the_total() {
+        for asks in [false, true] {
+            let request = request(Presence::Attended, !asks);
+            // How long the first run took before the later ones repair.
+            for first in [0, 50, 840, 1200, 1500] {
+                let first = Duration::from_secs(first).min(attempt_budget(
+                    0,
+                    false,
+                    Duration::ZERO,
+                    &request,
+                ));
+                let elapsed = (1..ATTEMPTS).fold(first, |elapsed, attempt| {
+                    elapsed + attempt_budget(attempt, true, elapsed, &request)
+                });
+                assert!(elapsed <= total_budget(&request));
+            }
+        }
     }
 
     #[test]

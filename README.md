@@ -52,7 +52,7 @@ Debian 12 and newer are all supported).
 | --- | --- |
 | `--version V` | Select an exact Computer version. |
 | `--channel NAME` | Select `main` (default), `alpha`, or a named feature channel. Resolved once through Hands; mutually exclusive with `--version`. |
-| `--yes`, `-y` | Accept the selected version without an attended confirmation. Unattended runs never ask; invocation is consent. |
+| `--yes`, `-y` | Accept the selected version without an attended confirmation. Unattended runs never ask; invocation is consent. A run counts as unattended when there is no terminal, and on Windows also when its messages do not go to a console (PowerShell ISE, a tool that captures output). A question nobody answers within 5 minutes ends the run without installing. |
 | `--allow-downgrade` | Explicitly allow an older target. Otherwise the request is held. |
 | `--json` | Print a structured result instead of the human result line. |
 | `--setup ARGS…` | Entry scripts only (`install.sh`, `install.ps1`; on Windows the pasted `irm … \| iex` puts `raft-computer` on the current session's PATH, so run `raft-computer setup /my-server` as the next line; `$env:RAFT_COMPUTER_SETUP` still works for scripts): after a successful install, run `raft-computer setup ARGS…` with the installed binary. Everything after `--setup` is passed to setup; put install options before it. Not combinable with `--json`. Example: `curl -fsSL …/install.sh \| sh -s -- --setup /my-server`. |
@@ -198,8 +198,8 @@ name as the identity: K's slots, receipts, the sidecar cache,
 ordinary upgrade, and a candidate -> `X` is an upgrade to the same bytes
 (the service restarts once and the installation is then recorded as `X`).
 
-A request refused before it starts an operation of its own (held, declined,
-downgrade, release not resolved) while an earlier installation is still
+A request refused before it starts an operation of its own (held, downgrade,
+release not resolved) while an earlier installation is still
 unresolved, and before it attempted any recovery itself, fails with
 `earlier_recovery_pending`: nothing was changed, the earlier installation's
 records are left for the repair, and the refusal's own code stays in
@@ -207,7 +207,10 @@ records are left for the repair, and the refusal's own code stays in
 operation, ran K's recovery, or is the supervisor's next worker after a failed
 settlement) stays `unresolved` (`recovery_unresolved`), so the supervisor and
 the entry script keep retrying. So does one whose own repair already stopped or
-replaced something; a repair that ends before that is described below.
+replaced something; a repair that ends before that is described below. A question
+answered with no, or not answered, always ends the request: behind an
+unresolved installation it is `earlier_recovery_pending` too, also after a
+recovery attempt, and `reason` keeps the answer.
 
 The installer runs the product's `start` and `stop` through a helper that
 saves a record before the command and marks it completed after. When that

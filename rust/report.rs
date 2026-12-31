@@ -447,7 +447,7 @@ impl Receipt {
     }
 
     /// A request refused before it started an operation of its own (held,
-    /// declined, release not resolved) while an earlier installation is still
+    /// release not resolved; the user's answer: `refuse_by_answer`) while an earlier installation is still
     /// unresolved. Nothing was changed by this request and no later worker
     /// continues it, so it is `failed` with `earlier_recovery_pending`: the
     /// caller can settle it at once instead of waiting for a recovery that
@@ -465,6 +465,22 @@ impl Receipt {
         self.exit_code = Outcome::Failed.exit_code();
         self.reason = Some(EARLIER_RECOVERY_PENDING_REASON.into());
         self.code = Some(FailureCode::EarlierRecoveryPending);
+    }
+
+    /// The user's answer (no, or none) while an earlier installation is still
+    /// unresolved. Final like `refuse_for_earlier_recovery`, also after this
+    /// request's own recovery attempt: that may have changed something, so the
+    /// reason does not say that nothing was. It keeps the answer instead.
+    pub fn refuse_by_answer(&mut self, unresolved: bool) {
+        let own = self.reason.take().unwrap_or_default();
+        self.refuse_for_earlier_recovery(unresolved);
+        self.reason = Some(if unresolved {
+            format!(
+                "An earlier installation on this computer is unfinished and needs a repair. {own}"
+            )
+        } else {
+            own
+        });
     }
 
     fn keep_request_failure(&mut self, replacement: FailureCode) {
