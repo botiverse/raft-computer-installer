@@ -198,8 +198,8 @@ name as the identity: K's slots, receipts, the sidecar cache,
 ordinary upgrade, and a candidate -> `X` is an upgrade to the same bytes
 (the service restarts once and the installation is then recorded as `X`).
 
-A request refused before it starts an operation of its own (held, declined,
-downgrade, release not resolved) while an earlier installation is still
+A request refused before it starts an operation of its own (held, downgrade,
+release not resolved) while an earlier installation is still
 unresolved, and before it attempted any recovery itself, fails with
 `earlier_recovery_pending`: nothing was changed, the earlier installation's
 records are left for the repair, and the refusal's own code stays in

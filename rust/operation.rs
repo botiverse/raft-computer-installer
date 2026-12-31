@@ -2140,7 +2140,9 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
             // Final even after a recovery attempt: exit 3 would start the
             // next worker, which would only ask the same question again.
             result.refuse_by_answer(unresolved);
-            if unresolved {
+            // Without a recovery of its own, this run stopped nothing: the user
+            // may have stopped the Computer long before it.
+            if unresolved && recovery_attempted {
                 let running = previous_running.or_else(|| damage_running(cfg));
                 say_if_left_down(cfg, running, &mut result);
             }

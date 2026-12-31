@@ -447,7 +447,7 @@ impl Receipt {
     }
 
     /// A request refused before it started an operation of its own (held,
-    /// declined, release not resolved) while an earlier installation is still
+    /// release not resolved; the user's answer: `refuse_by_answer`) while an earlier installation is still
     /// unresolved. Nothing was changed by this request and no later worker
     /// continues it, so it is `failed` with `earlier_recovery_pending`: the
     /// caller can settle it at once instead of waiting for a recovery that
