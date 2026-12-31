@@ -467,6 +467,22 @@ impl Receipt {
         self.code = Some(FailureCode::EarlierRecoveryPending);
     }
 
+    /// The user's answer (no, or none) while an earlier installation is still
+    /// unresolved. Final like `refuse_for_earlier_recovery`, also after this
+    /// request's own recovery attempt: that may have changed something, so the
+    /// reason does not say that nothing was. It keeps the answer instead.
+    pub fn refuse_by_answer(&mut self, unresolved: bool) {
+        let own = self.reason.take().unwrap_or_default();
+        self.refuse_for_earlier_recovery(unresolved);
+        self.reason = Some(if unresolved {
+            format!(
+                "An earlier installation on this computer is unfinished and needs a repair. {own}"
+            )
+        } else {
+            own
+        });
+    }
+
     fn keep_request_failure(&mut self, replacement: FailureCode) {
         if let Some(code) = self.code.filter(|code| *code != replacement) {
             self.detail

@@ -366,17 +366,7 @@ fn finish(
     let untouched = matches!(outcome, Outcome::Held | Outcome::Failed);
     if plan.inherited_unresolved && untouched {
         keep_damage(cfg, plan.running)?;
-        // This request's own recovery, before the repair, may have stopped the
-        // service and failed to start it again. A repair that ends this early
-        // may know only from the earlier upgrade that the service ran.
-        let ran = plan
-            .running
-            .or_else(|| host::read(cfg).ok().map(|state| state.running));
-        if ran == Some(true)
-            && host::installed_product_processes(cfg).is_ok_and(|found| found.is_empty())
-        {
-            say_not_running(&mut result);
-        }
+        say_if_left_down(cfg, plan.running, &mut result);
     }
     result.preserve_unresolved(plan.inherited_unresolved && !untouched);
     let result = result.finish(cfg)?;
@@ -384,6 +374,18 @@ fn finish(
         settle_terminal_metadata(cfg, &result);
     }
     Ok(Reply::receipt(result))
+}
+
+/// This request's own recovery may have stopped the service and failed to
+/// start it again. A request that ends before its own operation may know only
+/// from the earlier one (`running`) that the service ran.
+fn say_if_left_down(cfg: &Config, running: Option<bool>, result: &mut Receipt) {
+    let ran = running.or_else(|| host::read(cfg).ok().map(|state| state.running));
+    if ran == Some(true)
+        && host::installed_product_processes(cfg).is_ok_and(|found| found.is_empty())
+    {
+        say_not_running(result);
+    }
 }
 
 /// Puts that the Computer is down in place of "Nothing was changed.".
@@ -1739,7 +1741,7 @@ fn unanswered_copy(target: &str) -> (String, String) {
     (
         format!("Nobody answered the install question within {minutes} minutes."),
         format!(
-            "Nobody answered the install question within {minutes} minutes, so Raft Computer {target} was not installed. Run the same install command again and answer y. To install without the question, first run: {setting}"
+            "Nobody answered the install question within {minutes} minutes, so Raft Computer {target} was not installed. Run the same install command again and answer y. To install without the question, run `{setting}` first."
         ),
     )
 }
@@ -2132,20 +2134,17 @@ pub async fn execute(cfg: &Config, request: &Request) -> Result<Reply> {
             Answer::Missing => Some(unanswered_copy(&manifest.version)),
         };
         if let Some((reason, line)) = refused {
-            return reject(
-                cfg,
-                request,
-                Some(manifest.version),
-                from,
-                // Final even after a recovery attempt: exit 3 would start the
-                // next worker, which would only ask the same question again.
-                Earlier {
-                    unresolved,
-                    recovery_attempted: false,
-                },
-                (FailureCode::InstallationDeclined, reason),
-                &line,
-            );
+            let mut result = receipt(request, Some(manifest.version), from, Outcome::Held, line);
+            result.code = Some(FailureCode::InstallationDeclined);
+            result.reason = Some(reason);
+            // Final even after a recovery attempt: exit 3 would start the
+            // next worker, which would only ask the same question again.
+            result.refuse_by_answer(unresolved);
+            if unresolved {
+                let running = previous_running.or_else(|| damage_running(cfg));
+                say_if_left_down(cfg, running, &mut result);
+            }
+            return Ok(Reply::receipt(result.finish(cfg)?));
         }
     }
     let kind = if broken {

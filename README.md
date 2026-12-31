@@ -207,7 +207,10 @@ records are left for the repair, and the refusal's own code stays in
 operation, ran K's recovery, or is the supervisor's next worker after a failed
 settlement) stays `unresolved` (`recovery_unresolved`), so the supervisor and
 the entry script keep retrying. So does one whose own repair already stopped or
-replaced something; a repair that ends before that is described below.
+replaced something; a repair that ends before that is described below. A question
+answered with no, or not answered, always ends the request: behind an
+unresolved installation it is `earlier_recovery_pending` too, also after a
+recovery attempt, and `reason` keeps the answer.
 
 The installer runs the product's `start` and `stop` through a helper that
 saves a record before the command and marks it completed after. When that

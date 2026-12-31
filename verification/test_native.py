@@ -2343,9 +2343,8 @@ class InstallerContract(unittest.TestCase):
                 self.assertEqual(machine.json(["upgrade", "--version", "1.1.0"])["receipt"]["outcome"], "promoted")
                 self.assertEqual(machine.live()["version"], "1.1.0")
 
-    def test_a_repair_that_leaves_the_computer_down_says_so(self):
-        # The recovery of the same request stopped the Computer and could not
-        # start it again; then the repair's download fails.
+    def upgrade_waiting_in_stop(self):
+        # A running 1.0.0 whose upgrade to 1.1.0 waits inside `stop`.
         machine = self.machine()
         machine.json(["install", "--version", "1.0.0"])
         machine.product(["login"])
@@ -2355,15 +2354,25 @@ class InstallerContract(unittest.TestCase):
         gate = machine.home / "stop.gate"
         exchange(machine.home, "upgrade", id="left-down", env={"RCI_FIXTURE_STOP_GATE": str(gate)})
         wait_for(gate.exists, timeout=40)
+        return machine, gate
+
+    def lose_stop_helper(self, machine, gate):
+        # Kills the helper that ran `stop`; no `start` succeeds from here on.
         record, = (machine.state / "commands").glob("*.json")
         helper = json.loads(record.read_text())["helper"]["pid"]
         self.assertNotIn(helper, (os.getpid(), 0, 1))
-        (machine.home / "fixture-login").unlink()  # `start` fails from here on
+        (machine.home / "fixture-login").unlink()
         if WINDOWS:
             subprocess.run(["taskkill", "/PID", str(helper), "/F"], check=True, capture_output=True)
         else:
             os.kill(helper, signal.SIGKILL)
         gate.with_suffix(".release").touch()
+
+    def test_a_repair_that_leaves_the_computer_down_says_so(self):
+        # The recovery of the same request stopped the Computer and could not
+        # start it again; then the repair's download fails.
+        machine, gate = self.upgrade_waiting_in_stop()
+        self.lose_stop_helper(machine, gate)
         path = machine.state / "receipts" / (sha(b"left-down") + ".json")
         wait_for(lambda: path.exists() and machine.live() is None, timeout=60)
         # Without what the first request downloaded: the repair would use it.
@@ -2489,6 +2498,35 @@ class InstallerContract(unittest.TestCase):
         receipt = machine.receipt(ident)
         self.assertEqual(receipt["code"], "earlier_recovery_pending")
         self.assertEqual(receipt["detail"]["requestCode"], "installation_declined")
+        self.assertIn("The installation was declined.", receipt["reason"])
+        self.assertNotIn("nothing was changed", receipt["reason"])
+
+    @unittest.skipIf(WINDOWS, "the visible question is answered through a Unix PTY")
+    def test_a_declined_question_says_that_the_recovery_left_the_computer_down(self):
+        # This run's own recovery stops the Computer and cannot start it again;
+        # then the user declines. "Nothing was changed" would be wrong.
+        machine, gate = self.upgrade_waiting_in_stop()
+        worker = json.loads((machine.state / "gate/upgrade.lock").read_text())["pid"]
+        supervisor = int(subprocess.check_output(["ps", "-o", "ppid=", "-p", str(worker)]))
+        self.assertNotIn(supervisor, (os.getpid(), 0, 1))
+        os.kill(supervisor, signal.SIGKILL)
+        os.kill(worker, signal.SIGKILL)
+        self.assertIsNotNone(machine.live())
+        self.lose_stop_helper(machine, gate)
+        ident = "declined-down"
+        def answered():
+            code, output = self.answer_at_a_terminal(machine, ["upgrade", "--version", "1.1.0"], b"n\n",
+                extra={"RAFT_COMPUTER_OPERATION_ID": ident})
+            return (code, output) if "Another" not in output else None
+        code, output = wait_for(answered, timeout=90)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count("[y/N]"), 1, output)
+        self.assertIn("Installation declined. Raft Computer was not running when this finished. Run `raft-computer start`.", output)
+        receipt = machine.receipt(ident)
+        self.assertEqual(receipt["code"], "earlier_recovery_pending")
+        self.assertIn("The installation was declined. Raft Computer was not running when this finished.", receipt["reason"])
+        self.assertNotIn("nothing was changed", receipt["reason"])
+        self.assertIsNone(machine.live())
 
     @unittest.skipUnless(WINDOWS, "only Windows gives a program a console nobody can see")
     def test_a_hidden_console_is_not_asked_for_consent(self):
